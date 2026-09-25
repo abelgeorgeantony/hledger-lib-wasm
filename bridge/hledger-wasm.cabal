@@ -15,6 +15,7 @@ executable hledger-wasm
     , time
     , ghc-experimental
     , containers
+    , megaparsec
   default-language: Haskell2010
   ghc-options:
     -no-hs-main

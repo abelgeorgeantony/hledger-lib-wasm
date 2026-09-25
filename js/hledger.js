@@ -46,6 +46,7 @@ export class HledgerSession {
   #instance = null;
   #handle = null;
   #loadToken = 0;
+  #forecast = false;
 
   // Constructors can't be async in JS, so creation goes through this
   // factory instead — the class is unusable until the shared WASM
@@ -79,7 +80,10 @@ export class HledgerSession {
     }
 
     await this.#freeCurrentHandle();
-    if (result.ok) this.#handle = result.handle;
+    if (result.ok) {
+      this.#handle = result.handle;
+      this.#forecast = forecast;
+    }
     return result;
   }
 
@@ -135,7 +139,7 @@ export class HledgerSession {
   async balanceTransaction(txnText) {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
     const result = JSON.parse(
-      await this.#instance.exports.balanceTransaction(this.#handle, txnText)
+      await this.#instance.exports.balanceTransaction(this.#handle, txnText, this.#forecast ? "1" : "")
     );
     return result;
   }
@@ -144,7 +148,7 @@ export class HledgerSession {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
 
     const result = JSON.parse(
-      await this.#instance.exports.updateTransaction(this.#handle, index, txnText)
+      await this.#instance.exports.updateTransaction(this.#handle, index, txnText, this.#forecast ? "1" : "")
     );
 
     return result;
@@ -154,7 +158,7 @@ export class HledgerSession {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
 
     const result = JSON.parse(
-      await this.#instance.exports.deleteTransaction(this.#handle, index)
+      await this.#instance.exports.deleteTransaction(this.#handle, index, this.#forecast ? "1" : "")
     );
 
     return result;

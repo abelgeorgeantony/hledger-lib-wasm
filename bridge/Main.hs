@@ -23,7 +23,7 @@ import Hledger.Read.RulesReader (readRules, readJournalFromCsv)
 import Hledger.Data.Types 
   ( Journal, jpricedirectives, AccountType(..)
   , MixedAmount, DateSpan(..), EFDay(..), Interval(..)
-  , jperiodictxns, ptinterval, jtxns
+  , jperiodictxns, ptinterval, jtxns, jfiles
   , Transaction(..), Posting(..)
   )
 import Hledger.Data.Amount (showMixedAmount)
@@ -61,6 +61,7 @@ import Hledger.Reports.ReportTypes (CBCSubreportSpec(..), DisplayName, CompoundP
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text.Encoding as TE
 
+import Text.Megaparsec.Pos (SourcePos(..), unPos)
 
 {-# NOINLINE journalTable #-}
 journalTable :: IORef (Map.Map Int Journal, Int)
@@ -100,9 +101,9 @@ inferBudgetInterval journal =
 foreign export javascript "parseJournal" hs_parseJournal :: JSString -> JSString -> IO JSString
 foreign export javascript "parseCsv" hs_parseCsv :: JSString -> JSString -> IO JSString
 foreign export javascript "runReport" hs_runReport :: Int -> JSString -> JSString -> IO JSString
-foreign export javascript "balanceTransaction" hs_balanceTransaction :: Int -> JSString -> IO JSString
-foreign export javascript "updateTransaction" hs_updateTransaction :: Int -> Int -> JSString -> IO JSString
-foreign export javascript "deleteTransaction" hs_deleteTransaction :: Int -> Int -> IO JSString
+foreign export javascript "balanceTransaction" hs_balanceTransaction :: Int -> JSString -> JSString -> IO JSString
+foreign export javascript "updateTransaction" hs_updateTransaction :: Int -> Int -> JSString -> JSString -> IO JSString
+foreign export javascript "deleteTransaction" hs_deleteTransaction :: Int -> Int -> JSString -> IO JSString
 foreign export javascript "freeJournal" hs_freeJournal :: Int -> IO ()
 
 foreign export javascript "getJournalJSON" hs_getJournalJSON :: Int -> IO JSString
@@ -251,6 +252,46 @@ hs_runReport handle jsReportName jsQuery = do
             ["ok" .= False, "error" .= ("unknown report: " ++ other)]
 
 
+-- HELPER FUNCTIONS
+-- The verbatim text of the currently loaded file — the ground truth we splice against.
+journalRawText :: Journal -> T.Text
+journalRawText j = case jfiles j of
+  ((_, txt):_) -> txt
+  []           -> ""
+
+-- 0-based [startLine, endLine) span a transaction occupies in its source text.
+txnLineSpan :: Transaction -> (Int, Int)
+txnLineSpan t =
+  let (startPos, endPos) = tsourcepos t
+  in (unPos (sourceLine startPos) - 1, unPos (sourceLine endPos) - 1)
+
+-- Replace exactly the lines [startLine, endLine) with a freshly rendered transaction.
+spliceTransaction :: T.Text -> Int -> Int -> T.Text -> T.Text
+spliceTransaction rawText startLine endLine newTxnText =
+  let allLines = T.lines rawText
+      before   = take startLine allLines
+      after    = drop endLine allLines
+      newLines = T.lines (T.stripEnd newTxnText)
+  in T.intercalate "\n" (before ++ newLines ++ after)
+
+-- Remove exactly the lines [startLine, endLine), swallowing one trailing
+-- blank line so repeated add/delete doesn't leave gaps behind.
+deleteTxnSpliced :: T.Text -> Int -> Int -> T.Text
+deleteTxnSpliced rawText startLine endLine =
+  let allLines = T.lines rawText
+      endLine' = if endLine < length allLines && T.null (T.strip (allLines !! endLine))
+                 then endLine + 1
+                 else endLine
+      before = take startLine allLines
+      after  = drop endLine' allLines
+  in T.intercalate "\n" (before ++ after)
+
+-- Append a new transaction to the end of the file, blank-line separated.
+appendTransaction :: T.Text -> T.Text -> T.Text
+appendTransaction rawText newTxnText
+  | T.null (T.strip rawText) = T.stripEnd newTxnText
+  | otherwise                = T.stripEnd rawText <> "\n\n" <> T.stripEnd newTxnText
+
 -- Parses a raw single transaction string into a Transaction AST node (Requires IO for ExceptT)
 parseTxnIO :: T.Text -> IO (Either String Transaction)
 parseTxnIO txt = do
@@ -289,63 +330,100 @@ deleteTxnAtIndex idx j =
        in journalBalanceTransactions defbalancingopts modifiedJournal
 
 
-hs_balanceTransaction :: Int -> JSString -> IO JSString
-hs_balanceTransaction handle jsTxnText = do
+hs_balanceTransaction :: Int -> JSString -> JSString -> IO JSString
+hs_balanceTransaction handle jsTxnText jsForecast = do
   (tbl, nextId) <- readIORef journalTable
   case Map.lookup handle tbl of
     Nothing -> jsonResponse ["ok" .= False, "error" .= ("invalid handle" :: String)]
     Just journal -> do
       today <- utctDay <$> getCurrentTime
-      let parseOpts = definputopts { _ioDay = today }
+      let miniParseOpts = definputopts { _ioDay = today }
       let txnText = T.pack (fromJSString jsTxnText)
-      
-      result <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" txnText
+
+      result <- runExceptT $ parseAndFinaliseJournal (journalp miniParseOpts) miniParseOpts "input" txnText
       case result of
         Left err -> jsonResponse ["ok" .= False, "error" .= err]
         Right miniJournal -> case jtxns miniJournal of
           [t] -> do
             let j' = journal { jtxns = jtxns journal ++ [t] }
             case journalBalanceTransactions defbalancingopts j' of
-              Right balancedJ -> do
-                -- KEY ADDITION: Save the updated journal back to WASM memory
-                writeIORef journalTable (Map.insert handle balancedJ tbl, nextId)
-                
-                case reverse (jtxns balancedJ) of
-                  (balancedT:_) -> jsonResponse ["ok" .= True, "data" .= showTransaction balancedT]
-                  [] -> jsonResponse ["ok" .= False, "error" .= ("unexpected empty journal" :: String)]
               Left err -> jsonResponse ["ok" .= False, "error" .= err]
+              Right balancedJ -> case reverse (jtxns balancedJ) of
+                [] -> jsonResponse ["ok" .= False, "error" .= ("unexpected empty journal" :: String)]
+                (balancedT:_) -> do
+                  let newRawText = appendTransaction (journalRawText journal) (showTransaction balancedT)
+                      forecastEnabled = not (null (fromJSString jsForecast))
+                      fullParseOpts = miniParseOpts
+                        { forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing }
+                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp fullParseOpts) fullParseOpts "input" newRawText
+                  case reparsed of
+                    Left err -> jsonResponse ["ok" .= False, "error" .= ("saved, but failed to re-parse the merged journal: " ++ err)]
+                    Right finalJ -> do
+                      writeIORef journalTable (Map.insert handle finalJ tbl, nextId)
+                      jsonResponse ["ok" .= True, "data" .= showTransaction balancedT, "rawText" .= newRawText]
           _ -> jsonResponse ["ok" .= False, "error" .= ("expected exactly one transaction" :: String)]
 
--- Export: updateTransaction
-hs_updateTransaction :: Int -> Int -> JSString -> IO JSString
-hs_updateTransaction handle idx jsTxnText = do
+hs_updateTransaction :: Int -> Int -> JSString -> JSString -> IO JSString
+hs_updateTransaction handle idx jsTxnText jsForecast = do
   (tbl, _) <- readIORef journalTable
   case Map.lookup handle tbl of
     Nothing -> jsonResponse ["ok" .= False, "error" .= ("Invalid or expired session handle" :: String)]
     Just journal -> do
-      let rawTxnText = T.pack (fromJSString jsTxnText)
-      parsed <- parseTxnIO rawTxnText
-      case parsed of
-        Left parseErr -> jsonResponse ["ok" .= False, "error" .= parseErr]
-        Right newTxn  -> case replaceTxnAtIndex idx newTxn journal of
-          Left err -> jsonResponse ["ok" .= False, "error" .= err]
-          Right updatedJournal -> do
-            -- Save back to WASM memory state
-            atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle updatedJournal t, nextId), ())
-            jsonResponse ["ok" .= True]
+      let txns = jtxns journal
+      if idx < 0 || idx >= length txns
+        then jsonResponse ["ok" .= False, "error" .= ("Transaction index out of bounds" :: String)]
+        else do
+          let oldTxn = txns !! idx
+              rawTxnText = T.pack (fromJSString jsTxnText)
+          parsed <- parseTxnIO rawTxnText
+          case parsed of
+            Left parseErr -> jsonResponse ["ok" .= False, "error" .= parseErr]
+            Right newTxn -> case replaceTxnAtIndex idx newTxn journal of
+              Left err -> jsonResponse ["ok" .= False, "error" .= err]
+              Right updatedJournal -> do
+                let balancedTxn          = jtxns updatedJournal !! idx
+                    (startLine, endLine) = txnLineSpan oldTxn
+                    newRawText           = spliceTransaction (journalRawText journal) startLine endLine (showTransaction balancedTxn)
+                today <- utctDay <$> getCurrentTime
+                let forecastEnabled = not (null (fromJSString jsForecast))
+                    parseOpts = definputopts
+                      { _ioDay = today
+                      , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
+                      }
+                reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" newRawText
+                case reparsed of
+                  Left err -> jsonResponse ["ok" .= False, "error" .= ("updated, but failed to re-parse the journal: " ++ err)]
+                  Right finalJ -> do
+                    atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
+                    jsonResponse ["ok" .= True, "rawText" .= newRawText]
 
--- Export: deleteTransaction
-hs_deleteTransaction :: Int -> Int -> IO JSString
-hs_deleteTransaction handle idx = do
+hs_deleteTransaction :: Int -> Int -> JSString -> IO JSString
+hs_deleteTransaction handle idx jsForecast = do
   (tbl, _) <- readIORef journalTable
   case Map.lookup handle tbl of
     Nothing -> jsonResponse ["ok" .= False, "error" .= ("Invalid or expired session handle" :: String)]
-    Just journal -> case deleteTxnAtIndex idx journal of
-      Left err -> jsonResponse ["ok" .= False, "error" .= err]
-      Right updatedJournal -> do
-        -- Save back to WASM memory state
-        atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle updatedJournal t, nextId), ())
-        jsonResponse ["ok" .= True]
+    Just journal -> do
+      let txns = jtxns journal
+      if idx < 0 || idx >= length txns
+        then jsonResponse ["ok" .= False, "error" .= ("Transaction index out of bounds" :: String)]
+        else case deleteTxnAtIndex idx journal of  -- validates the index/balances; result discarded, we rebuild from spliced text
+          Left err -> jsonResponse ["ok" .= False, "error" .= err]
+          Right _ -> do
+            let oldTxn               = txns !! idx
+                (startLine, endLine) = txnLineSpan oldTxn
+                newRawText           = deleteTxnSpliced (journalRawText journal) startLine endLine
+            today <- utctDay <$> getCurrentTime
+            let forecastEnabled = not (null (fromJSString jsForecast))
+                parseOpts = definputopts
+                  { _ioDay = today
+                  , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
+                  }
+            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" newRawText
+            case reparsed of
+              Left err -> jsonResponse ["ok" .= False, "error" .= ("deleted, but failed to re-parse the remaining journal: " ++ err)]
+              Right finalJ -> do
+                atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
+                jsonResponse ["ok" .= True, "rawText" .= newRawText]
 
 hs_freeJournal :: Int -> IO ()
 hs_freeJournal handle =
