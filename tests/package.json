@@ -1,0 +1,7 @@
+{
+  "name": "hledger-lib-wasm-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "dependencies": { "@bjorn3/browser_wasi_shim": "0.4.2" }
+}

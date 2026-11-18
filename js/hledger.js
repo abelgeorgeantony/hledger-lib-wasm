@@ -109,6 +109,22 @@ export class HledgerSession {
   async cashflow(query = "") { return this.#runReport("cashflow", query); }
   async budget(query = "") { return this.#runReport("budget", query); }
 
+  // The account type hledger resolved for every account that has postings:
+  // { ok, data: [{ account, type }] }, type === null when the account is unclassified.
+  // (Requires a build with the "account-types" feature; older builds answer "unknown report".)
+  async accountTypes() { return this.#runReport("accounttypes", ""); }
+
+  /**
+   * What the loaded WASM build can do: { ok, bridgeVersion, hledgerLib, features: [...] }.
+   * A build that predates engineInfo resolves { ok:true, bridgeVersion:1, features:[] } so the
+   * frontend can refuse to trust behaviour older builds get wrong instead of guessing.
+   */
+  async engineInfo() {
+    const fn = this.#instance.exports.engineInfo;
+    if (typeof fn !== "function") return { ok: true, bridgeVersion: 1, hledgerLib: null, features: [] };
+    return JSON.parse(await fn());
+  }
+
 
   async #freeCurrentHandle() {
     if (this.#handle !== null) {
@@ -164,6 +180,20 @@ export class HledgerSession {
     return result;
   }
 
+
+  /**
+   * Deletes several transactions in ONE atomic engine call. `indices` are transaction ids
+   * (as returned by getJournalJSON) relative to the journal as currently loaded. On success
+   * resolves { ok:true, rawText, deleted }; on any failure nothing is changed.
+   */
+  async deleteTransactions(indices) {
+    if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
+    const fn = this.#instance.exports.deleteTransactions;
+    if (typeof fn !== "function") {
+      return { ok: false, unsupported: true, error: "This hledger engine build can't delete several transactions at once." };
+    }
+    return JSON.parse(await fn(this.#handle, JSON.stringify(indices), this.#forecast ? "1" : ""));
+  }
 
   async getJournalJSON() {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };

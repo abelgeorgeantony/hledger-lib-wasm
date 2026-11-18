@@ -8,13 +8,16 @@ import qualified Data.Map.Strict as Map
 import Data.IORef
 import System.IO.Unsafe (unsafePerformIO)
 import Control.Monad.Except (runExceptT)
-import Data.Aeson (encode, object, (.=), toJSON, Value)
+import Data.Aeson (encode, object, (.=), toJSON, Value, eitherDecodeStrict)
 import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.Aeson.Types (Pair)
 import Data.Time.Clock (getCurrentTime, utctDay)
 import Data.Time.Calendar (toGregorian, fromGregorian, Day)
-import Data.List (nub, minimumBy)
+import Data.List (nub, minimumBy, sortBy)
 import Data.Ord (comparing)
+import Data.Maybe (isNothing)
+import qualified Data.IntSet as IntSet
+import Data.Char (isDigit)
 
 import Hledger.Read (parseAndFinaliseJournal, forecast_, _ioDay, definputopts, InputOpts, balancingopts_)
 import Hledger.Data.Balancing (BalancingOpts(..), defbalancingopts, journalBalanceTransactions)
@@ -25,14 +28,19 @@ import Hledger.Data.Types
   , MixedAmount, DateSpan(..), EFDay(..), Interval(..)
   , jperiodictxns, ptinterval, jtxns, jfiles
   , Transaction(..), Posting(..)
+  , NormalSign(..), Rounding(..), HasAmounts(..)
   )
-import Hledger.Data.Amount (showMixedAmount)
+import Hledger.Data.Amount (showMixedAmount, maNegate)
+import Hledger.Data.Posting (generatedTransactionTagName)
 import Hledger.Data.Journal
   ( journalAccountNames
   , journalPayeesDeclaredOrUsed
   , journalCommoditiesUsed
   , journalTagsDeclaredOrUsed
   , journalDateSpan
+  , journalAccountType
+  , journalAccountNamesUsed
+  , journalCommodityStylesWith
   )
 import Hledger.Data.Transaction (showTransaction)
 import Hledger.Reports.BalanceReport (balanceReport)
@@ -41,7 +49,7 @@ import Hledger.Reports.EntriesReport (entriesReport)
 import Hledger.Reports.BudgetReport (BudgetReport)
 import qualified Hledger.Reports.BudgetReport as Lib
 import Hledger.Reports.ReportOptions
-  (defreportopts, ReportSpec(..), ReportOpts(..), reportOptsToSpec)
+  (defreportopts, ReportSpec(..), ReportOpts(..), reportOptsToSpec, BalanceAccumulation(..))
 import Hledger.Data.JournalChecks
   ( journalCheckBalanceAssertions
   , journalCheckOrdereddates
@@ -104,35 +112,90 @@ foreign export javascript "runReport" hs_runReport :: Int -> JSString -> JSStrin
 foreign export javascript "balanceTransaction" hs_balanceTransaction :: Int -> JSString -> JSString -> IO JSString
 foreign export javascript "updateTransaction" hs_updateTransaction :: Int -> Int -> JSString -> JSString -> IO JSString
 foreign export javascript "deleteTransaction" hs_deleteTransaction :: Int -> Int -> JSString -> IO JSString
+foreign export javascript "deleteTransactions" hs_deleteTransactions :: Int -> JSString -> JSString -> IO JSString
+foreign export javascript "engineInfo" hs_engineInfo :: IO JSString
 foreign export javascript "freeJournal" hs_freeJournal :: Int -> IO ()
 
 foreign export javascript "getJournalJSON" hs_getJournalJSON :: Int -> IO JSString
 
 
-mkSubreport :: T.Text -> [AccountType] -> Bool -> CBCSubreportSpec DisplayName
-mkSubreport title types increasesTotal = CBCSubreportSpec
+-- | The three statement reports, configured exactly like the hledger CLI's
+-- compound balance commands (hledger 1.52.1: Hledger/Cli/Commands/Balancesheet.hs,
+-- Incomestatement.hs, Cashflow.hs, and Hledger/Cli/CompoundBalanceCommand.hs).
+--
+-- 'compoundBalanceReport' alone is NOT equivalent to those commands. The CLI layer adds:
+--
+--   * a per-report accumulation mode (the library default, PerPeriod, shows the CHANGE
+--     over the report span; a balance sheet needs Historical = ending balances);
+--   * a sign convention per subreport: 'normalbalance_' only affects SORTING in the
+--     library, the actual sign flip is 'cbcsubreporttransform' (negate liabilities and
+--     revenues so they read as positive amounts);
+--   * 'cbcsubreportincreasestotal', which the library then uses to combine the
+--     (already transformed) subreport totals into the overall Net line;
+--   * commodity display styles applied to the finished report (HardRounding).
+--
+-- Callers cannot override any of this: the frontend only supplies a query string
+-- (e.g. "date:2026-11-01..2026-11-17"), which never touches accumulation or signs.
+mkSubreport :: T.Text -> [AccountType] -> NormalSign -> Bool -> CBCSubreportSpec DisplayName
+mkSubreport title types sign increasesTotal = CBCSubreportSpec
   { cbcsubreporttitle          = title
   , cbcsubreportquery          = Type types
-  , cbcsubreportoptions        = id
-  , cbcsubreporttransform      = id
+  , cbcsubreportoptions        = \ropts -> ropts { normalbalance_ = Just sign }
+  , cbcsubreporttransform      = case sign of
+                                   NormallyNegative -> fmap maNegate
+                                   NormallyPositive -> id
   , cbcsubreportincreasestotal = increasesTotal
   }
 
+-- | Set the accumulation mode the way the CLI does (after the spec is built).
+withAccumulation :: BalanceAccumulation -> ReportSpec -> ReportSpec
+withAccumulation acc rspec = rspec { _rsReportOpts = (_rsReportOpts rspec) { balanceaccum_ = acc } }
+
+-- | Apply the journal's commodity display styles to a finished report, like the CLI does.
+styleReport :: HasAmounts a => Journal -> a -> a
+styleReport j = styleAmounts (journalCommodityStylesWith HardRounding j)
+
+-- | Balance Sheet: HISTORICAL ending balances. Assets (+), Liabilities (shown positive, subtracted in Net).
 balanceSheetReport :: ReportSpec -> Journal -> CompoundPeriodicReport DisplayName MixedAmount
-balanceSheetReport rspec j = compoundBalanceReport rspec j
-  [ mkSubreport "Assets" [Asset] True
-  , mkSubreport "Liabilities" [Liability] False
-  ]
+balanceSheetReport rspec j = styleReport j $
+  compoundBalanceReport (withAccumulation Historical rspec) j
+    [ mkSubreport "Assets"      [Asset]     NormallyPositive True
+    , mkSubreport "Liabilities" [Liability] NormallyNegative False
+    ]
 
+-- | Income Statement: PER-PERIOD changes. Revenues (shown positive), Expenses (+), Net = Revenues - Expenses.
 incomeStatementReport :: ReportSpec -> Journal -> CompoundPeriodicReport DisplayName MixedAmount
-incomeStatementReport rspec j = compoundBalanceReport rspec j
-  [ mkSubreport "Revenues" [Revenue] True
-  , mkSubreport "Expenses" [Expense] False
-  ]
+incomeStatementReport rspec j = styleReport j $
+  compoundBalanceReport (withAccumulation PerPeriod rspec) j
+    [ mkSubreport "Revenues" [Revenue] NormallyNegative True
+    , mkSubreport "Expenses" [Expense] NormallyPositive False
+    ]
 
+-- | Cashflow Statement: PER-PERIOD changes of Cash-type accounts.
 cashflowReport :: ReportSpec -> Journal -> CompoundPeriodicReport DisplayName MixedAmount
-cashflowReport rspec j = compoundBalanceReport rspec j
-  [ mkSubreport "Cash flows" [Cash] True ]
+cashflowReport rspec j = styleReport j $
+  compoundBalanceReport (withAccumulation PerPeriod rspec) j
+    [ mkSubreport "Cash flows" [Cash] NormallyPositive True ]
+
+
+-- | Diagnostic: the account type hledger resolved for every account that has postings
+-- (null = unclassified: such accounts appear in none of the statements).
+accountTypeDiagnostics :: Journal -> Value
+accountTypeDiagnostics j = toJSON
+  [ object [ "account" .= a, "type" .= fmap accountTypeName (journalAccountType j a) ]
+  | a <- journalAccountNamesUsed j ]
+
+accountTypeName :: AccountType -> T.Text
+accountTypeName t = case t of
+  Asset       -> "Asset"
+  Liability   -> "Liability"
+  Equity      -> "Equity"
+  Revenue     -> "Revenue"
+  Expense     -> "Expense"
+  Cash        -> "Cash"
+  Conversion  -> "Conversion"
+  Gain        -> "Gain"
+  _           -> T.pack (show t)
 
 
 defaultChecks :: [(T.Text, Journal -> Either String ())]
@@ -227,6 +290,8 @@ hs_runReport handle jsReportName jsQuery = do
             ["ok" .= True, "data" .= toJSON (jpricedirectives journal)]
           "payees" -> jsonResponse
             ["ok" .= True, "data" .= journalPayeesDeclaredOrUsed journal]
+          "accounttypes" -> jsonResponse
+            ["ok" .= True, "data" .= accountTypeDiagnostics journal]
           "commodities" -> jsonResponse
             ["ok" .= True, "data" .= journalCommoditiesUsed journal]
           "tags" -> jsonResponse
@@ -253,11 +318,35 @@ hs_runReport handle jsReportName jsQuery = do
 
 
 -- HELPER FUNCTIONS
--- The verbatim text of the currently loaded file — the ground truth we splice against.
+-- The name the root journal text is parsed under (see hs_parseJournal). Transactions
+-- parsed from the root text carry this as the 'sourceName' of their 'tsourcepos';
+-- transactions pulled in by an `include` directive carry the included file's path.
+rootSourceName :: FilePath
+rootSourceName = "input"
+
+-- The verbatim text of the ROOT file — the ground truth we splice against.
 journalRawText :: Journal -> T.Text
-journalRawText j = case jfiles j of
-  ((_, txt):_) -> txt
-  []           -> ""
+journalRawText j = case lookup rootSourceName (jfiles j) of
+  Just txt -> txt
+  Nothing  -> case jfiles j of
+    ((_, txt):_) -> txt
+    []           -> ""
+
+-- | Why this transaction can NOT be safely spliced into the root text (Nothing = it can).
+--
+-- Line numbers in 'tsourcepos' are relative to the transaction's OWN source file, but
+-- every mutation below splices the ROOT file's text. For a transaction that came from an
+-- included file that would silently delete or rewrite unrelated lines of the root file,
+-- so such transactions are refused. Forecast transactions (generated from periodic rules)
+-- have no text in any file at all.
+mutationBlocker :: Transaction -> Maybe T.Text
+mutationBlocker t
+  | src /= rootSourceName =
+      Just ("it comes from the included file \"" <> T.pack src <> "\" - edit that file instead")
+  | any ((== generatedTransactionTagName) . fst) (ttags t) =
+      Just "it is a forecast transaction generated from a periodic rule, not stored in the file"
+  | otherwise = Nothing
+  where src = sourceName (fst (tsourcepos t))
 
 -- 0-based [startLine, endLine) span a transaction occupies in its source text.
 txnLineSpan :: Transaction -> (Int, Int)
@@ -285,6 +374,29 @@ deleteTxnSpliced rawText startLine endLine =
       before = take startLine allLines
       after  = drop endLine' allLines
   in T.intercalate "\n" (before ++ after)
+
+-- Remove SEVERAL transactions in one pass. Every span refers to the ORIGINAL text, so
+-- removing one can never shift another (no index/line drift). Same blank-line rule as
+-- 'deleteTxnSpliced': one trailing blank line is swallowed with its transaction.
+-- Left (error) if a span is out of range, overlaps another, or doesn't start where a
+-- transaction header (a date in column 0) should - nothing is ever guessed.
+deleteTxnsSpliced :: T.Text -> [(Int, Int)] -> Either String T.Text
+deleteTxnsSpliced rawText spans =
+  let allLines  = T.lines rawText
+      n         = length allLines
+      blankSet  = IntSet.fromList [ i | (i, l) <- zip [0 ..] allLines, T.null (T.strip l) ]
+      isHeader i = case drop i allLines of
+                     (l:_) -> maybe False (isDigit . fst) (T.uncons l)
+                     []    -> False
+      ordered   = sortBy (comparing fst) spans
+      overlaps  = or (zipWith (\(_, e1) (s2, _) -> s2 < e1) ordered (drop 1 ordered))
+      inRange (st, en) = st >= 0 && st < en && en <= n
+      swallow (st, en) = (st, if IntSet.member en blankSet then en + 1 else en)
+      dead      = IntSet.fromList (concat [ [st .. en' - 1] | sp <- ordered, let (st, en') = swallow sp ])
+  in if not (all inRange ordered)          then Left "a transaction's source lines are out of range"
+     else if overlaps                      then Left "selected transactions' source lines overlap"
+     else if not (all (isHeader . fst) ordered) then Left "a transaction's source position doesn't match the file text"
+     else Right (T.intercalate "\n" [ l | (i, l) <- zip [0 ..] allLines, not (IntSet.member i dead) ])
 
 -- Append a new transaction to the end of the file, blank-line separated.
 appendTransaction :: T.Text -> T.Text -> T.Text
@@ -377,6 +489,8 @@ hs_updateTransaction handle idx jsTxnText jsForecast = do
               rawTxnText = T.pack (fromJSString jsTxnText)
           parsed <- parseTxnIO rawTxnText
           case parsed of
+            _ | Just why <- mutationBlocker oldTxn ->
+                  jsonResponse ["ok" .= False, "error" .= ("Can't edit this transaction: " <> why)]
             Left parseErr -> jsonResponse ["ok" .= False, "error" .= parseErr]
             Right newTxn -> case replaceTxnAtIndex idx newTxn journal of
               Left err -> jsonResponse ["ok" .= False, "error" .= err]
@@ -407,6 +521,8 @@ hs_deleteTransaction handle idx jsForecast = do
       if idx < 0 || idx >= length txns
         then jsonResponse ["ok" .= False, "error" .= ("Transaction index out of bounds" :: String)]
         else case deleteTxnAtIndex idx journal of  -- validates the index/balances; result discarded, we rebuild from spliced text
+          _ | Just why <- mutationBlocker (txns !! idx) ->
+                jsonResponse ["ok" .= False, "error" .= ("Can't delete this transaction: " <> why)]
           Left err -> jsonResponse ["ok" .= False, "error" .= err]
           Right _ -> do
             let oldTxn               = txns !! idx
@@ -424,6 +540,61 @@ hs_deleteTransaction handle idx jsForecast = do
               Right finalJ -> do
                 atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
                 jsonResponse ["ok" .= True, "rawText" .= newRawText]
+
+-- | Delete several transactions ATOMICALLY. `jsIndices` is a JSON array of transaction
+-- ids (the zero-based indices getJournalJSON hands out), all relative to the journal as
+-- it is loaded NOW. Either every transaction is removed and the resulting text re-parses,
+-- or nothing changes: the loaded journal handle is only replaced on full success.
+hs_deleteTransactions :: Int -> JSString -> JSString -> IO JSString
+hs_deleteTransactions handle jsIndices jsForecast = do
+  (tbl, _) <- readIORef journalTable
+  let failWith :: T.Text -> IO JSString
+      failWith msg = jsonResponse ["ok" .= False, "error" .= msg]
+  case Map.lookup handle tbl of
+    Nothing -> failWith "Invalid or expired session handle"
+    Just journal ->
+      case eitherDecodeStrict (TE.encodeUtf8 (T.pack (fromJSString jsIndices))) :: Either String [Int] of
+        Left e -> failWith ("Bad transaction list: " <> T.pack e)
+        Right requested -> do
+          let idxs   = nub requested
+              txnMap = Map.fromList (zip [0 :: Int ..] (jtxns journal))
+              found  = [ (i, Map.lookup i txnMap) | i <- idxs ]
+          if null idxs then failWith "No transactions were selected."
+          else if any (isNothing . snd) found then failWith "Transaction index out of bounds"
+          else case [ (i, why) | (i, Just t) <- found, Just why <- [mutationBlocker t] ] of
+            ((i, why) : _) -> failWith ("Can't delete transaction " <> T.pack (show (i + 1)) <> ": " <> why)
+            [] -> do
+              let spans = [ txnLineSpan t | (_, Just t) <- found ]
+              case deleteTxnsSpliced (journalRawText journal) spans of
+                Left e -> failWith (T.pack e)
+                Right newRawText -> do
+                  today <- utctDay <$> getCurrentTime
+                  let forecastEnabled = not (null (fromJSString jsForecast))
+                      parseOpts = definputopts
+                        { _ioDay = today
+                        , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
+                        }
+                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" newRawText
+                  case reparsed of
+                    Left err -> failWith ("The journal would not re-parse after deleting: " <> T.pack err)
+                    Right finalJ -> do
+                      atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
+                      jsonResponse ["ok" .= True, "rawText" .= newRawText, "deleted" .= length idxs]
+
+-- | What this build can do, so the frontend can refuse to show numbers an older build
+-- would get wrong instead of guessing. Bump 'bridgeVersion' when a contract changes.
+hs_engineInfo :: IO JSString
+hs_engineInfo = jsonResponse
+  [ "ok" .= True
+  , "bridgeVersion" .= (2 :: Int)
+  , "hledgerLib" .= ("1.52.1" :: String)
+  , "features" .= ([ "statements-cli-semantics"   -- balancesheet/incomestatement/cashflow match the hledger CLI
+                   , "account-types"              -- runReport "accounttypes"
+                   , "batch-delete"               -- deleteTransactions
+                   , "mutation-source-guard"      -- edit/delete refuse included-file & forecast transactions
+                   , "transaction-source-info"    -- getJournalJSON: source / editable / blockedReason
+                   ] :: [String])
+  ]
 
 hs_freeJournal :: Int -> IO ()
 hs_freeJournal handle =
@@ -446,6 +617,9 @@ hs_getJournalJSON handle = do
       , "description" .= tdescription t
       , "postings" .= map formatPosting (tpostings t)
       , "rawText" .= showTransaction t
+      , "source" .= sourceName (fst (tsourcepos t))
+      , "editable" .= isNothing (mutationBlocker t)
+      , "blockedReason" .= mutationBlocker t
       ]
     formatPosting p = object
       [ "account" .= paccount p
