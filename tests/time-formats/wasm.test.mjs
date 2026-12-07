@@ -13,10 +13,14 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const shimPath = [
+  resolve(root, "tests/time-formats/node_modules/@bjorn3/browser_wasi_shim/dist/index.js"),
+  resolve(root, "tests/node_modules/@bjorn3/browser_wasi_shim/dist/index.js"),
+].find((p) => existsSync(p)) ?? resolve(root, "tests/node_modules/@bjorn3/browser_wasi_shim/dist/index.js");
 const need = {
   "wasm/hledger-wasm-final.js": resolve(root, "wasm/hledger-wasm-final.js"),
   "wasm/hledger-wasm-final.wasm.gz": resolve(root, "wasm/hledger-wasm-final.wasm.gz"),
-  "tests/time-formats/node_modules/@bjorn3/browser_wasi_shim": resolve(root, "tests/time-formats/node_modules/@bjorn3/browser_wasi_shim/dist/index.js"),
+  "@bjorn3/browser_wasi_shim": shimPath,
 };
 const missing = Object.entries(need).filter(([, p]) => !existsSync(p)).map(([n]) => n);
 

@@ -208,3 +208,13 @@ test("large journal: delete 500 of 2000 transactions in one call", async (t) => 
   assert.deepStrictEqual(left, Array.from({ length: N }, (_, i) => `txn-${i}`).filter((_, i) => !pick.has(i)));
   console.log(`      (batch delete of 500/${N} took ${ms} ms)`);
 });
+
+test("EOF without trailing newline: editing or deleting the last transaction does not corrupt the file", async () => {
+  const noNl = "2026-01-01 first\n    assets:bank  INR 10\n    equity:open\n\n2026-01-02 last\n    assets:bank  INR 20\n    equity:open";
+  await engine.load(noNl);
+  const del = await engine.del(1);
+  assert.ok(del.ok, del.error);
+  assert.ok(!del.rawText.includes("last") && !del.rawText.includes("INR 20"));
+  assert.ok(del.rawText.endsWith("\n"));
+  assert.deepStrictEqual(await descs(), ["first"]);
+});

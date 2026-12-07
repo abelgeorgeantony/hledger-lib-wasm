@@ -1,10 +1,20 @@
+const isPrivateHost = (h) =>
+  h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".local") ||
+  /^10\.\d+\.\d+\.\d+$/.test(h) || /^192\.168\.\d+\.\d+$/.test(h) || /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(h);
+
 const isLocalDev =
   window.location.protocol === "file:" ||
-  window.location.hostname === "localhost" ||
-  window.location.hostname === "127.0.0.1";
+  isPrivateHost(window.location.hostname);
+
+const localHost =
+  window.location.protocol === "file:" || !window.location.hostname
+    ? "localhost"
+    : window.location.hostname.includes(":") && !window.location.hostname.startsWith("[")
+      ? `[${window.location.hostname}]`
+      : window.location.hostname;
 
 const wasmUrlPrefix = isLocalDev
-  ? "http://localhost:5001/wasm/"
+  ? `http://${localHost}:5001/wasm/`
   : "https://cdn.jsdelivr.net/gh/abelgeorgeantony/hledger-lib-wasm@main/wasm/";
 
 
@@ -25,6 +35,9 @@ function getSharedInstance() {
       const instance_exports = {};
 
       const compressed = await fetch((wasmUrlPrefix + "hledger-wasm-final.wasm.gz"));
+      if (compressed.ok === false) {
+        throw new Error(`Failed to fetch hledger WASM (HTTP ${compressed.status} ${compressed.statusText})`);
+      }
       const decompressed = compressed.body.pipeThrough(new DecompressionStream("gzip"));
       const bytes = await new Response(decompressed).arrayBuffer();
 
@@ -37,7 +50,11 @@ function getSharedInstance() {
       wasi.initialize(instance);
 
       return instance;
-    })();
+    })().catch((err) => {
+      // Never cache a rejected promise permanently: Retry must be able to try again.
+      sharedInstancePromise = null;
+      throw err;
+    });
   }
   return sharedInstancePromise;
 }
@@ -224,16 +241,27 @@ export class HledgerSession {
 
 
   async parseCsv(csvText, rulesText, forecast = false) {
-    this.fs.setFile("rules.csv.rules", rulesText);
+    const tmpRulesPath = "__wedger_tmp_rules__.rules";
+    this.fs.setFile(tmpRulesPath, rulesText);
     const myToken = ++this.#loadToken;
-    const result = JSON.parse(await this.#instance.exports.parseCsv(csvText, "rules.csv.rules"));
+    let result;
+    try {
+      result = JSON.parse(await this.#instance.exports.parseCsv(csvText, tmpRulesPath));
+    } finally {
+      this.fs.deleteFile(tmpRulesPath);
+    }
     // same stale-result guard as loadJournal
     if (myToken !== this.#loadToken) {
       if (result.ok) await this.#instance.exports.freeJournal(result.handle);
       return { ok: false, error: "superseded by a newer load" };
     }
     await this.#freeCurrentHandle();
-    if (result.ok) { this.#handle = result.handle; this.#format = "journal"; this.#loadInfo = { format: "journal" }; }
+    if (result.ok) {
+      this.#handle = result.handle;
+      this.#forecast = false;
+      this.#format = "journal";
+      this.#loadInfo = { format: "journal" };
+    }
     return result;
   }
 

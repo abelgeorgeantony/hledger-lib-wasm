@@ -24,14 +24,14 @@ import qualified Data.IntSet as IntSet
 import Data.Char (isDigit)
 
 import Hledger.Read (parseAndFinaliseJournal, forecast_, _ioDay, definputopts, InputOpts, balancingopts_)
-import Hledger.Data.Balancing (BalancingOpts(..), defbalancingopts, journalBalanceTransactions)
+import Hledger.Data.Balancing (BalancingOpts(..), defbalancingopts)
 import Hledger.Read.JournalReader (journalp)
 import Hledger.Read.TimeclockReader (timeclockfilep)
 import Hledger.Read.TimedotReader (timedotfilep)
 import Hledger.Read.RulesReader (readRules, readJournalFromCsv)
 import Hledger.Data.Types 
   ( Journal, jpricedirectives, AccountType(..)
-  , MixedAmount, DateSpan(..), EFDay(..), Interval(..)
+  , MixedAmount, DateSpan(..), EFDay(..), Interval(..), Period(..)
   , jperiodictxns, ptinterval, jtxns, jfiles
   , Transaction(..), Posting(..)
   , NormalSign(..), Rounding(..), HasAmounts(..)
@@ -41,12 +41,16 @@ import Hledger.Data.Posting (generatedTransactionTagName)
 import Hledger.Data.Journal
   ( journalAccountNames
   , journalPayeesDeclaredOrUsed
+  , journalPayeesUsed
   , journalCommoditiesUsed
   , journalTagsDeclaredOrUsed
+  , journalTagsUsed
   , journalDateSpan
   , journalAccountType
   , journalAccountNamesUsed
   , journalCommodityStylesWith
+  , filterJournalTransactions
+  , filterJournalPostings
   )
 import Hledger.Data.Transaction (showTransaction)
 import Hledger.Reports.BalanceReport (balanceReport)
@@ -68,7 +72,7 @@ import Hledger.Data.JournalChecks
   , journalCheckUniqueleafnames
   )
 
-import Hledger.Query (Query(..), queryDateSpan')
+import Hledger.Query (Query(..), queryDateSpan', matchesPriceDirective)
 import Hledger.Reports.MultiBalanceReport (compoundBalanceReport)
 import Hledger.Reports.ReportTypes (CBCSubreportSpec(..), DisplayName, CompoundPeriodicReport)
 
@@ -238,14 +242,15 @@ accountTypeName t = case t of
 
 defaultChecks :: [(T.Text, Journal -> Either String ())]
 defaultChecks =
-  [ ("ordereddates", journalCheckOrdereddates)
-  , ("balanceassertions", journalCheckBalanceAssertions)
+  [ ("balanceassertions", journalCheckBalanceAssertions)
   ]
 
 strictChecks :: [(T.Text, Journal -> Either String ())]
 strictChecks = defaultChecks ++
-  [ ("commodities", journalCheckCommodities)
+  [ ("ordereddates", journalCheckOrdereddates)
+  , ("commodities", journalCheckCommodities)
   , ("accounts", journalCheckAccounts)
+  , ("payees", journalCheckPayees)
   , ("tags", journalCheckTags)
   , ("recentassertions", journalCheckRecentAssertions)
   , ("pairedconversion", journalCheckPairedConversionPostings)
@@ -285,15 +290,21 @@ formatClock = T.pack . formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S"
 --   * hledger's timeclock reader reports pairing problems with 'error' from pure code. Those are
 --     caught here (after forcing the transactions, which is where they surface) and returned as
 --     an ordinary failure, instead of escaping as an exception out of the WASM export.
+-- | Shared InputOpts for both loading and mutating journals: ignore balance assertions
+-- during load/edit so journals with broken assertions stay editable (assertions are
+-- still checked explicitly by Reports -> Check / Strict check).
+journalParseOpts :: Day -> Bool -> InputOpts
+journalParseOpts today forecastEnabled = definputopts
+  { balancingopts_ = (balancingopts_ definputopts) { ignore_assertions_ = True }
+  , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
+  , _ioDay = today
+  }
+
 parseInputText :: InputFormat -> Bool -> T.Text -> IO (Either String Journal)
 parseInputText fmt forecastRequested text = do
   today <- currentLocalDay
   let forecastEnabled = forecastRequested && fmt == FormatJournal
-      parseOpts = definputopts
-        { balancingopts_ = (balancingopts_ definputopts) { ignore_assertions_ = True }
-        , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
-        , _ioDay = today
-        }
+      parseOpts = journalParseOpts today forecastEnabled
       parse = case fmt of
         FormatJournal   -> parseAndFinaliseJournal (journalp parseOpts)       parseOpts rootSourceName text
         FormatTimeclock -> parseAndFinaliseJournal (timeclockfilep parseOpts) parseOpts rootSourceName text
@@ -354,13 +365,30 @@ hs_parseCsv jsCsvText jsRulesPath = do
   let rulesPath = fromJSString jsRulesPath
   result <- runExceptT $ do
     rules <- readRules rulesPath
-    readJournalFromCsv rules rulesPath csvText Nothing
+    readJournalFromCsv rules "input.csv" csvText Nothing
   case result of
     Left err -> jsonResponse ["ok" .= False, "error" .= err]
     Right j -> do
       handle <- registerJournal FormatJournal j
       jsonResponse ["ok" .= True, "handle" .= handle]
 
+
+-- | Split a query string on whitespace while preserving single- or double-quoted spans
+-- (matching shell tokenization for hledger's querystring_).
+splitQueryWords :: T.Text -> [T.Text]
+splitQueryWords = filter (not . T.null) . go Nothing [] [] . T.unpack
+  where
+    flush cur acc = if null cur then acc else T.pack (reverse cur) : acc
+    go _ cur acc [] = reverse (flush cur acc)
+    go Nothing cur acc (c:cs)
+      | c == '"' || c == '\'' = go (Just c) cur acc cs
+      | c == '\\', (x:xs) <- cs = go Nothing (x:cur) acc xs
+      | c == ' ' || c == '\t' || c == '\n' || c == '\r' = go Nothing [] (flush cur acc) cs
+      | otherwise = go Nothing (c:cur) acc cs
+    go (Just q) cur acc (c:cs)
+      | c == q = go Nothing cur acc cs
+      | c == '\\', q == '"', (x:xs) <- cs = go (Just q) (x:cur) acc xs
+      | otherwise = go (Just q) (c:cur) acc cs
 
 jsonResponse :: [Pair] -> IO JSString
 jsonResponse = pure . toJSString . T.unpack . TE.decodeUtf8 . BL.toStrict . encode . object
@@ -371,54 +399,65 @@ hs_runReport handle jsReportName jsQuery = do
     Nothing -> jsonResponse ["ok" .= False, "error" .= ("invalid handle" :: String)]
     Just journal -> do
       today <- currentLocalDay
-      let queryWords = T.words (T.pack (fromJSString jsQuery))
+      let queryWords = splitQueryWords (T.pack (fromJSString jsQuery))
       let ropts = defreportopts { querystring_ = queryWords }
       case reportOptsToSpec today ropts of
         Left err -> jsonResponse ["ok" .= False, "error" .= ("bad query: " ++ err)]
-        Right rspec -> case fromJSString jsReportName of
-          "accounts" -> jsonResponse
-            ["ok" .= True, "data" .= journalAccountNames journal]
-          "balance" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (balanceReport rspec journal)]
-          "check" -> jsonResponse
-            ["ok" .= True, "data" .= runChecks defaultChecks journal]
-          "checkstrict" -> jsonResponse
-            ["ok" .= True, "data" .= runChecks strictChecks journal]
-          "register" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (postingsReport rspec journal)]
-          "print" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (entriesReport rspec journal)]
-          "printtext" -> jsonResponse
-            ["ok" .= True, "data" .= T.intercalate "\n" (map showTransaction (entriesReport rspec journal))]
-          "prices" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (jpricedirectives journal)]
-          "payees" -> jsonResponse
-            ["ok" .= True, "data" .= journalPayeesDeclaredOrUsed journal]
-          "accounttypes" -> jsonResponse
-            ["ok" .= True, "data" .= accountTypeDiagnostics journal]
-          "commodities" -> jsonResponse
-            ["ok" .= True, "data" .= journalCommoditiesUsed journal]
-          "tags" -> jsonResponse
-            ["ok" .= True, "data" .= journalTagsDeclaredOrUsed journal]
-          "balancesheet" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (balanceSheetReport rspec journal)]
-          "incomestatement" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (incomeStatementReport rspec journal)]
-          "cashflow" -> jsonResponse
-            ["ok" .= True, "data" .= toJSON (cashflowReport rspec journal)]
-          "budget" -> do
-            let ropts' = (_rsReportOpts rspec) { interval_ = inferBudgetInterval journal }
-            case reportOptsToSpec today ropts' of
-              Left err -> jsonResponse ["ok" .= False, "error" .= ("bad query: " ++ err)]
-              Right budgetRspec -> do
-                let qspan = queryDateSpan' (_rsQuery budgetRspec)
-                let reportspan = if qspan == DateSpan Nothing Nothing
-                                  then widenToYears (journalDateSpan False journal)
-                                  else qspan
-                jsonResponse
-                  ["ok" .= True, "data" .= toJSON (Lib.budgetReport budgetRspec defbalancingopts reportspan journal)]
-          other -> jsonResponse
-            ["ok" .= False, "error" .= ("unknown report: " ++ other)]
+        Right rspec ->
+          let q  = _rsQuery rspec
+              fq = filterJournalTransactions q journal
+              fp = filterJournalPostings q fq
+          in case fromJSString jsReportName of
+            "accounts" -> jsonResponse
+              ["ok" .= True, "data" .= if null queryWords then journalAccountNames journal else journalAccountNamesUsed fp]
+            "balance" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (styleReport journal (balanceReport rspec journal))]
+            "check" -> jsonResponse
+              ["ok" .= True, "data" .= runChecks defaultChecks journal]
+            "checkstrict" -> jsonResponse
+              ["ok" .= True, "data" .= runChecks strictChecks journal]
+            "register" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (styleReport journal (postingsReport rspec journal))]
+            "print" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (entriesReport rspec journal)]
+            "printtext" -> jsonResponse
+              ["ok" .= True, "data" .= T.intercalate "\n" (map showTransaction (entriesReport rspec journal))]
+            "prices" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (if null queryWords then jpricedirectives journal else filter (matchesPriceDirective q) (jpricedirectives journal))]
+            "payees" -> jsonResponse
+              ["ok" .= True, "data" .= if null queryWords then journalPayeesDeclaredOrUsed journal else journalPayeesUsed fq]
+            "accounttypes" -> jsonResponse
+              ["ok" .= True, "data" .= accountTypeDiagnostics journal]
+            "commodities" -> jsonResponse
+              ["ok" .= True, "data" .= if null queryWords then journalCommoditiesUsed journal else journalCommoditiesUsed fp]
+            "tags" -> jsonResponse
+              ["ok" .= True, "data" .= if null queryWords then journalTagsDeclaredOrUsed journal else journalTagsUsed fq]
+            "balancesheet" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (balanceSheetReport rspec journal)]
+            "incomestatement" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (incomeStatementReport rspec journal)]
+            "cashflow" -> jsonResponse
+              ["ok" .= True, "data" .= toJSON (cashflowReport rspec journal)]
+            "budget" -> do
+              let qspan0 = queryDateSpan' (_rsQuery rspec)
+                  (thisYear, _, _) = toGregorian today
+                  (budgetPeriod, reportspan) = case (qspan0, journalDateSpan False journal) of
+                    (DateSpan Nothing Nothing, DateSpan Nothing Nothing) ->
+                      ( YearPeriod thisYear
+                      , DateSpan (Just (Exact (fromGregorian thisYear 1 1))) (Just (Exact (fromGregorian (thisYear + 1) 1 1)))
+                      )
+                    (DateSpan Nothing Nothing, sp) ->
+                      (period_ (_rsReportOpts rspec), widenToYears sp)
+                    (qs, _) ->
+                      (period_ (_rsReportOpts rspec), qs)
+                  ropts' = (_rsReportOpts rspec) { interval_ = inferBudgetInterval journal, period_ = budgetPeriod }
+              case reportOptsToSpec today ropts' of
+                Left err -> jsonResponse ["ok" .= False, "error" .= ("bad query: " ++ err)]
+                Right budgetRspec ->
+                  jsonResponse
+                    ["ok" .= True, "data" .= toJSON (Lib.budgetReport budgetRspec defbalancingopts reportspan journal)]
+            other -> jsonResponse
+              ["ok" .= False, "error" .= ("unknown report: " ++ other)]
 
 
 -- HELPER FUNCTIONS
@@ -443,6 +482,11 @@ journalRawText j = case lookup rootSourceName (jfiles j) of
 -- included file that would silently delete or rewrite unrelated lines of the root file,
 -- so such transactions are refused. Forecast transactions (generated from periodic rules)
 -- have no text in any file at all.
+-- | Normalize WASI preopen root paths ("/inc.journal" -> "inc.journal") while leaving "input" as-is.
+cleanSourceName :: FilePath -> FilePath
+cleanSourceName ('/':rest@(_:_)) = rest
+cleanSourceName s                = s
+
 mutationBlocker :: Transaction -> Maybe T.Text
 mutationBlocker t
   | src /= rootSourceName =
@@ -450,22 +494,34 @@ mutationBlocker t
   | any ((== generatedTransactionTagName) . fst) (ttags t) =
       Just "it is a forecast transaction generated from a periodic rule, not stored in the file"
   | otherwise = Nothing
-  where src = sourceName (fst (tsourcepos t))
+  where src = cleanSourceName (sourceName (fst (tsourcepos t)))
 
 -- 0-based [startLine, endLine) span a transaction occupies in its source text.
+-- When the last posting ends at EOF without a trailing newline, endPos stays on that line
+-- (sourceColumn endPos > 1) instead of advancing to column 1 of the next line.
 txnLineSpan :: Transaction -> (Int, Int)
 txnLineSpan t =
   let (startPos, endPos) = tsourcepos t
-  in (unPos (sourceLine startPos) - 1, unPos (sourceLine endPos) - 1)
+      startL = unPos (sourceLine startPos) - 1
+      endL   = if unPos (sourceColumn endPos) > 1
+               then unPos (sourceLine endPos)
+               else unPos (sourceLine endPos) - 1
+  in (startL, endL)
 
--- Replace exactly the lines [startLine, endLine) with a freshly rendered transaction.
+ensureTrailingNewline :: T.Text -> T.Text
+ensureTrailingNewline txt
+  | T.null txt         = ""
+  | T.last txt == '\n' = txt
+  | otherwise          = txt <> "\n"
+
+-- Replace exactly the lines [startLine, endLine) with the new transaction text.
 spliceTransaction :: T.Text -> Int -> Int -> T.Text -> T.Text
 spliceTransaction rawText startLine endLine newTxnText =
   let allLines = T.lines rawText
       before   = take startLine allLines
       after    = drop endLine allLines
       newLines = T.lines (T.stripEnd newTxnText)
-  in T.intercalate "\n" (before ++ newLines ++ after)
+  in ensureTrailingNewline (T.intercalate "\n" (before ++ newLines ++ after))
 
 -- Remove exactly the lines [startLine, endLine), swallowing one trailing
 -- blank line so repeated add/delete doesn't leave gaps behind.
@@ -477,7 +533,7 @@ deleteTxnSpliced rawText startLine endLine =
                  else endLine
       before = take startLine allLines
       after  = drop endLine' allLines
-  in T.intercalate "\n" (before ++ after)
+  in ensureTrailingNewline (T.intercalate "\n" (before ++ after))
 
 -- Remove SEVERAL transactions in one pass. Every span refers to the ORIGINAL text, so
 -- removing one can never shift another (no index/line drift). Same blank-line rule as
@@ -500,84 +556,57 @@ deleteTxnsSpliced rawText spans =
   in if not (all inRange ordered)          then Left "a transaction's source lines are out of range"
      else if overlaps                      then Left "selected transactions' source lines overlap"
      else if not (all (isHeader . fst) ordered) then Left "a transaction's source position doesn't match the file text"
-     else Right (T.intercalate "\n" [ l | (i, l) <- zip [0 ..] allLines, not (IntSet.member i dead) ])
+     else Right (ensureTrailingNewline (T.intercalate "\n" [ l | (i, l) <- zip [0 ..] allLines, not (IntSet.member i dead) ]))
 
 -- Append a new transaction to the end of the file, blank-line separated.
 appendTransaction :: T.Text -> T.Text -> T.Text
 appendTransaction rawText newTxnText
-  | T.null (T.strip rawText) = T.stripEnd newTxnText
-  | otherwise                = T.stripEnd rawText <> "\n\n" <> T.stripEnd newTxnText
+  | T.null (T.strip rawText) = ensureTrailingNewline (T.stripEnd newTxnText)
+  | otherwise                = ensureTrailingNewline (T.stripEnd rawText <> "\n\n" <> T.stripEnd newTxnText)
 
--- Parses a raw single transaction string into a Transaction AST node (Requires IO for ExceptT)
-parseTxnIO :: T.Text -> IO (Either String Transaction)
-parseTxnIO txt = do
-  today <- currentLocalDay
-  let parseOpts = definputopts { _ioDay = today }
-  result <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" txt
-  pure $ case result of
-    Left err -> Left err
-    Right j  -> case jtxns j of
-      [t] -> Right t
-      []  -> Left "No valid transaction found in the input text."
-      _   -> Left "Expected exactly 1 transaction."
+isGeneratedTxn :: Transaction -> Bool
+isGeneratedTxn t = any ((== generatedTransactionTagName) . fst) (ttags t)
 
--- Replace transaction at index i and validate balances
-replaceTxnAtIndex :: Int -> Transaction -> Journal -> Either String Journal
-replaceTxnAtIndex idx newTxn j =
-  let txns = jtxns j
-  in if idx < 0 || idx >= length txns
-     then Left "Transaction index out of bounds"
-     else 
-       let (before, _:after) = splitAt idx txns
-           updatedTxns       = before ++ [newTxn] ++ after
-           modifiedJournal   = j { jtxns = updatedTxns }
-       in journalBalanceTransactions defbalancingopts modifiedJournal
+realTxns :: Journal -> [Transaction]
+realTxns = filter (not . isGeneratedTxn) . jtxns
 
--- Delete transaction at index i and validate balances
-deleteTxnAtIndex :: Int -> Journal -> Either String Journal
-deleteTxnAtIndex idx j =
-  let txns = jtxns j
-  in if idx < 0 || idx >= length txns
-     then Left "Transaction index out of bounds"
-     else 
-       let (before, _:after) = splitAt idx txns
-           updatedTxns       = before ++ after
-           modifiedJournal   = j { jtxns = updatedTxns }
-       in journalBalanceTransactions defbalancingopts modifiedJournal
-
+-- | Extract a transaction's verbatim source lines from the root file when available,
+-- falling back to 'showTransaction' for generated/included/non-journal transactions.
+txnSourceText :: InputFormat -> [T.Text] -> Transaction -> T.Text
+txnSourceText fmt rootLines t
+  | fmt == FormatJournal
+  , isNothing (mutationBlocker t)
+  , let (st, en) = txnLineSpan t
+  , st >= 0 && st < en && en <= length rootLines
+  = T.intercalate "\n" (take (en - st) (drop st rootLines))
+  | otherwise
+  = showTransaction t
 
 balanceTransactionImpl :: Int -> JSString -> JSString -> IO JSString
 balanceTransactionImpl handle jsTxnText jsForecast = do
-  (tbl, nextId) <- readIORef journalTable
+  (tbl, _) <- readIORef journalTable
   case Map.lookup handle tbl of
     Nothing -> jsonResponse ["ok" .= False, "error" .= ("invalid handle" :: String)]
     Just journal -> do
-      today <- currentLocalDay
-      let miniParseOpts = definputopts { _ioDay = today }
       let txnText = T.pack (fromJSString jsTxnText)
-
-      result <- runExceptT $ parseAndFinaliseJournal (journalp miniParseOpts) miniParseOpts "input" txnText
-      case result of
-        Left err -> jsonResponse ["ok" .= False, "error" .= err]
-        Right miniJournal -> case jtxns miniJournal of
-          [t] -> do
-            let j' = journal { jtxns = jtxns journal ++ [t] }
-            case journalBalanceTransactions defbalancingopts j' of
-              Left err -> jsonResponse ["ok" .= False, "error" .= err]
-              Right balancedJ -> case reverse (jtxns balancedJ) of
-                [] -> jsonResponse ["ok" .= False, "error" .= ("unexpected empty journal" :: String)]
-                (balancedT:_) -> do
-                  let newRawText = appendTransaction (journalRawText journal) (showTransaction balancedT)
-                      forecastEnabled = not (null (fromJSString jsForecast))
-                      fullParseOpts = miniParseOpts
-                        { forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing }
-                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp fullParseOpts) fullParseOpts "input" newRawText
-                  case reparsed of
-                    Left err -> jsonResponse ["ok" .= False, "error" .= ("saved, but failed to re-parse the merged journal: " ++ err)]
-                    Right finalJ -> do
-                      writeIORef journalTable (Map.insert handle finalJ tbl, nextId)
-                      jsonResponse ["ok" .= True, "data" .= showTransaction balancedT, "rawText" .= newRawText]
-          _ -> jsonResponse ["ok" .= False, "error" .= ("expected exactly one transaction" :: String)]
+      if T.null (T.strip txnText)
+        then jsonResponse ["ok" .= False, "error" .= ("No valid transaction found in the input text." :: String)]
+        else do
+          today <- currentLocalDay
+          let newRawText      = appendTransaction (journalRawText journal) txnText
+              forecastEnabled = not (null (fromJSString jsForecast))
+              parseOpts       = journalParseOpts today forecastEnabled
+          reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+          case reparsed of
+            Left err -> jsonResponse ["ok" .= False, "error" .= err]
+            Right finalJ ->
+              let beforeCount = length (realTxns journal)
+                  afterReal   = realTxns finalJ
+              in if length afterReal /= beforeCount + 1
+                then jsonResponse ["ok" .= False, "error" .= ("Expected exactly one transaction." :: String)]
+                else do
+                  atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
+                  jsonResponse ["ok" .= True, "data" .= showTransaction (last afterReal), "rawText" .= newRawText]
 
 updateTransactionImpl :: Int -> Int -> JSString -> JSString -> IO JSString
 updateTransactionImpl handle idx jsTxnText jsForecast = do
@@ -589,31 +618,27 @@ updateTransactionImpl handle idx jsTxnText jsForecast = do
       if idx < 0 || idx >= length txns
         then jsonResponse ["ok" .= False, "error" .= ("Transaction index out of bounds" :: String)]
         else do
-          let oldTxn = txns !! idx
+          let oldTxn     = txns !! idx
               rawTxnText = T.pack (fromJSString jsTxnText)
-          parsed <- parseTxnIO rawTxnText
-          case parsed of
-            _ | Just why <- mutationBlocker oldTxn ->
-                  jsonResponse ["ok" .= False, "error" .= ("Can't edit this transaction: " <> why)]
-            Left parseErr -> jsonResponse ["ok" .= False, "error" .= parseErr]
-            Right newTxn -> case replaceTxnAtIndex idx newTxn journal of
-              Left err -> jsonResponse ["ok" .= False, "error" .= err]
-              Right updatedJournal -> do
-                let balancedTxn          = jtxns updatedJournal !! idx
-                    (startLine, endLine) = txnLineSpan oldTxn
-                    newRawText           = spliceTransaction (journalRawText journal) startLine endLine (showTransaction balancedTxn)
-                today <- currentLocalDay
-                let forecastEnabled = not (null (fromJSString jsForecast))
-                    parseOpts = definputopts
-                      { _ioDay = today
-                      , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
-                      }
-                reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" newRawText
-                case reparsed of
-                  Left err -> jsonResponse ["ok" .= False, "error" .= ("updated, but failed to re-parse the journal: " ++ err)]
-                  Right finalJ -> do
-                    atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
-                    jsonResponse ["ok" .= True, "rawText" .= newRawText]
+          case mutationBlocker oldTxn of
+            Just why -> jsonResponse ["ok" .= False, "error" .= ("Can't edit this transaction: " <> why)]
+            Nothing | T.null (T.strip rawTxnText) ->
+              jsonResponse ["ok" .= False, "error" .= ("No valid transaction found in the input text." :: String)]
+            Nothing -> do
+              today <- currentLocalDay
+              let (startLine, endLine) = txnLineSpan oldTxn
+                  newRawText           = spliceTransaction (journalRawText journal) startLine endLine rawTxnText
+                  forecastEnabled      = not (null (fromJSString jsForecast))
+                  parseOpts            = journalParseOpts today forecastEnabled
+              reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+              case reparsed of
+                Left err -> jsonResponse ["ok" .= False, "error" .= err]
+                Right finalJ ->
+                  if length (realTxns finalJ) /= length (realTxns journal)
+                    then jsonResponse ["ok" .= False, "error" .= ("Expected exactly one transaction." :: String)]
+                    else do
+                      atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
+                      jsonResponse ["ok" .= True, "rawText" .= newRawText]
 
 deleteTransactionImpl :: Int -> Int -> JSString -> IO JSString
 deleteTransactionImpl handle idx jsForecast = do
@@ -624,23 +649,18 @@ deleteTransactionImpl handle idx jsForecast = do
       let txns = jtxns journal
       if idx < 0 || idx >= length txns
         then jsonResponse ["ok" .= False, "error" .= ("Transaction index out of bounds" :: String)]
-        else case deleteTxnAtIndex idx journal of  -- validates the index/balances; result discarded, we rebuild from spliced text
-          _ | Just why <- mutationBlocker (txns !! idx) ->
-                jsonResponse ["ok" .= False, "error" .= ("Can't delete this transaction: " <> why)]
-          Left err -> jsonResponse ["ok" .= False, "error" .= err]
-          Right _ -> do
+        else case mutationBlocker (txns !! idx) of
+          Just why -> jsonResponse ["ok" .= False, "error" .= ("Can't delete this transaction: " <> why)]
+          Nothing -> do
             let oldTxn               = txns !! idx
                 (startLine, endLine) = txnLineSpan oldTxn
                 newRawText           = deleteTxnSpliced (journalRawText journal) startLine endLine
             today <- currentLocalDay
             let forecastEnabled = not (null (fromJSString jsForecast))
-                parseOpts = definputopts
-                  { _ioDay = today
-                  , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
-                  }
-            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" newRawText
+                parseOpts       = journalParseOpts today forecastEnabled
+            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
             case reparsed of
-              Left err -> jsonResponse ["ok" .= False, "error" .= ("deleted, but failed to re-parse the remaining journal: " ++ err)]
+              Left err -> jsonResponse ["ok" .= False, "error" .= ("Couldn't delete transaction (nothing was saved): " ++ err)]
               Right finalJ -> do
                 atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
                 jsonResponse ["ok" .= True, "rawText" .= newRawText]
@@ -674,13 +694,10 @@ deleteTransactionsImpl handle jsIndices jsForecast = do
                 Right newRawText -> do
                   today <- currentLocalDay
                   let forecastEnabled = not (null (fromJSString jsForecast))
-                      parseOpts = definputopts
-                        { _ioDay = today
-                        , forecast_ = if forecastEnabled then Just (DateSpan Nothing Nothing) else Nothing
-                        }
-                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts "input" newRawText
+                      parseOpts       = journalParseOpts today forecastEnabled
+                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
                   case reparsed of
-                    Left err -> failWith ("The journal would not re-parse after deleting: " <> T.pack err)
+                    Left err -> failWith ("The journal would not re-parse after deleting (nothing was saved): " <> T.pack err)
                     Right finalJ -> do
                       atomicModifyIORef' journalTable $ \(t, nextId) -> ((Map.insert handle finalJ t, nextId), ())
                       jsonResponse ["ok" .= True, "rawText" .= newRawText, "deleted" .= length idxs]
@@ -750,16 +767,17 @@ hs_getJournalJSON handle = do
     Nothing -> jsonResponse ["ok" .= False, "error" .= ("invalid handle" :: String)]
     Just journal -> do
       -- Zip the transactions with an index to give the UI a stable ID
-      let uiTxns = zipWith (formatTxn fmt) [0..] (jtxns journal)
+      let rootLines = T.lines (journalRawText journal)
+          uiTxns    = zipWith (formatTxn fmt rootLines) [0..] (jtxns journal)
       jsonResponse ["ok" .= True, "format" .= inputFormatName fmt, "data" .= uiTxns]
   where
-    formatTxn fmt idx t = object
+    formatTxn fmt rootLines idx t = object
       [ "id" .= (idx :: Int)
       , "date" .= tdate t
       , "description" .= tdescription t
       , "postings" .= map formatPosting (tpostings t)
-      , "rawText" .= showTransaction t
-      , "source" .= sourceName (fst (tsourcepos t))
+      , "rawText" .= txnSourceText fmt rootLines t
+      , "source" .= cleanSourceName (sourceName (fst (tsourcepos t)))
       , "editable" .= (fmt == FormatJournal && isNothing (mutationBlocker t))
       , "blockedReason" .= (if fmt == FormatJournal
                               then mutationBlocker t
