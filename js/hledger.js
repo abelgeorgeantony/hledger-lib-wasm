@@ -42,11 +42,34 @@ function getSharedInstance() {
   return sharedInstancePromise;
 }
 
+/** The text formats the engine can read. The format is always named by the caller, never guessed from the text. */
+export const INPUT_FORMATS = Object.freeze(["journal", "timeclock", "timedot"]);
+
+/** engineInfo().features a build needs before it can read each format (journals work on every build). */
+export const FORMAT_FEATURES = Object.freeze({
+  journal: [],
+  timeclock: ["parse-file", "timeclock-reader"],
+  timedot: ["parse-file", "timedot-reader"],
+});
+
+/**
+ * Whether an engineInfo() result can read `format`: { supported, missing: [feature names] }.
+ * An unknown format is never supported.
+ */
+export function formatSupport(info, format) {
+  if (!INPUT_FORMATS.includes(format)) return { supported: false, missing: [`format:${format}`] };
+  const have = new Set(info?.features ?? []);
+  const missing = FORMAT_FEATURES[format].filter((f) => !have.has(f));
+  return { supported: missing.length === 0, missing };
+}
+
 export class HledgerSession {
   #instance = null;
   #handle = null;
   #loadToken = 0;
   #forecast = false;
+  #format = null;          // the format of the loaded handle: "journal" | "timeclock" | "timedot"
+  #loadInfo = null;        // what the engine reported when it loaded it (timeclock: { asOf, utcOffsetMinutes })
 
   // Constructors can't be async in JS, so creation goes through this
   // factory instead — the class is unusable until the shared WASM
@@ -66,6 +89,64 @@ export class HledgerSession {
     return this.#handle !== null;
   }
 
+  /** The format of what is loaded ("journal" | "timeclock" | "timedot"), or null. */
+  get format() {
+    return this.#format;
+  }
+
+  /**
+   * What the engine reported about the load: { format, asOf?, utcOffsetMinutes? }.
+   * For a timeclock file, `asOf` is the engine's local clock, which is the moment running (unfinished)
+   * sessions were closed at, and `utcOffsetMinutes` is the zone that clock uses.
+   */
+  get loadInfo() {
+    return this.#loadInfo;
+  }
+
+  /**
+   * Loads text in the named format: "journal", "timeclock" or "timedot", each through hledger's own
+   * reader and finalisation. `options.forecast` only applies to journals.
+   * A newer load supersedes an older one that is still parsing; the older result is freed.
+   */
+  async loadFile(text, format, options = {}) {
+    if (!INPUT_FORMATS.includes(format)) {
+      return { ok: false, error: `Unsupported file format "${format}" (expected ${INPUT_FORMATS.join(", ")}).` };
+    }
+    const forecast = format === "journal" && !!options.forecast;
+    const parseFile = this.#instance.exports.parseFile;
+    if (typeof parseFile !== "function" && format !== "journal") {
+      return { ok: false, unsupported: true, error: `This hledger engine build can't read ${format} files. It needs a build with parseFile.` };
+    }
+    const myToken = ++this.#loadToken;
+    const result = JSON.parse(
+      typeof parseFile === "function"
+        ? await parseFile(format, text, JSON.stringify({ forecast }))
+        : await this.#instance.exports.parseJournal(text, forecast ? "1" : "")      // a build from before parseFile: journals only
+    );
+    return this.#adopt(result, myToken, format, forecast);
+  }
+
+  loadTimeclock(text, options = {}) { return this.loadFile(text, "timeclock", options); }
+  loadTimedot(text, options = {}) { return this.loadFile(text, "timedot", options); }
+
+  // Shared tail of every load: drop a superseded result, otherwise swap the handle and remember its format.
+  async #adopt(result, myToken, format, forecast) {
+    if (myToken !== this.#loadToken) {
+      // A newer load started while we were parsing: we lost the race. Free what we just parsed
+      // instead of leaking it, and leave the current handle alone.
+      if (result.ok) await this.#instance.exports.freeJournal(result.handle);
+      return { ok: false, error: "superseded by a newer load" };
+    }
+    await this.#freeCurrentHandle();
+    if (result.ok) {
+      this.#handle = result.handle;
+      this.#forecast = forecast;
+      this.#format = format;
+      this.#loadInfo = { format, ...(result.asOf != null ? { asOf: result.asOf } : {}), ...(result.utcOffsetMinutes != null ? { utcOffsetMinutes: result.utcOffsetMinutes } : {}) };
+    }
+    return result;
+  }
+
   async loadJournal(journalText, forecast = false) {
     const myToken = ++this.#loadToken;
     const result = JSON.parse(
@@ -83,6 +164,8 @@ export class HledgerSession {
     if (result.ok) {
       this.#handle = result.handle;
       this.#forecast = forecast;
+      this.#format = "journal";
+      this.#loadInfo = { format: "journal" };
     }
     return result;
   }
@@ -130,6 +213,8 @@ export class HledgerSession {
     if (this.#handle !== null) {
       await this.#instance.exports.freeJournal(this.#handle);
       this.#handle = null;
+      this.#format = null;
+      this.#loadInfo = null;
     }
   }
 
@@ -148,12 +233,21 @@ export class HledgerSession {
       return { ok: false, error: "superseded by a newer load" };
     }
     await this.#freeCurrentHandle();
-    if (result.ok) this.#handle = result.handle;
+    if (result.ok) { this.#handle = result.handle; this.#format = "journal"; this.#loadInfo = { format: "journal" }; }
     return result;
+  }
+
+  // Transaction edits rewrite JOURNAL text. A timeclock/timedot handle is a read-only reporting projection;
+  // those files are edited as text by the application. (The engine refuses too; this fails earlier and clearer.)
+  #notJournal() {
+    return this.#format !== "journal"
+      ? { ok: false, error: `This is a ${this.#format} file. Transaction edits only apply to journals; time files are edited as text.` }
+      : null;
   }
 
   async balanceTransaction(txnText) {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
+    if (this.#notJournal()) return this.#notJournal();
     const result = JSON.parse(
       await this.#instance.exports.balanceTransaction(this.#handle, txnText, this.#forecast ? "1" : "")
     );
@@ -162,6 +256,7 @@ export class HledgerSession {
 
   async updateTransaction(index, txnText) {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
+    if (this.#notJournal()) return this.#notJournal();
 
     const result = JSON.parse(
       await this.#instance.exports.updateTransaction(this.#handle, index, txnText, this.#forecast ? "1" : "")
@@ -172,6 +267,7 @@ export class HledgerSession {
 
   async deleteTransaction(index) {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
+    if (this.#notJournal()) return this.#notJournal();
 
     const result = JSON.parse(
       await this.#instance.exports.deleteTransaction(this.#handle, index, this.#forecast ? "1" : "")
@@ -188,6 +284,7 @@ export class HledgerSession {
    */
   async deleteTransactions(indices) {
     if (!this.isLoaded) return { ok: false, error: "no journal loaded" };
+    if (this.#notJournal()) return this.#notJournal();
     const fn = this.#instance.exports.deleteTransactions;
     if (typeof fn !== "function") {
       return { ok: false, unsupported: true, error: "This hledger engine build can't delete several transactions at once." };
