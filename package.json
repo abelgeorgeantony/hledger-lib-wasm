@@ -1,0 +1,50 @@
+{
+  "name": "hledger-lib-wasm",
+  "version": "0.4.0",
+  "description": "WebAssembly/WASI bridge for hledger-lib 2.0 in browsers, Web Workers, and Node.js",
+  "type": "module",
+  "main": "./js/hledger.js",
+  "types": "./js/hledger.d.ts",
+  "exports": {
+    ".": {
+      "types": "./js/hledger.d.ts",
+      "import": "./js/hledger.js"
+    },
+    "./storage": {
+      "types": "./js/hledger.d.ts",
+      "import": "./js/storage.js"
+    },
+    "./worker": "./js/worker.js",
+    "./worker-session": {
+      "types": "./js/hledger.d.ts",
+      "import": "./js/worker-session.js"
+    },
+    "./wasm/*": "./wasm/*"
+  },
+  "files": [
+    "js/",
+    "wasm/hledger-wasm-final.js",
+    "wasm/hledger-wasm-final.wasm.gz",
+    "wasm/hledger-wasm-final.wasm.br",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "./build.sh",
+    "test": "npm --prefix tests test"
+  },
+  "dependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "hledger",
+    "accounting",
+    "plain-text-accounting",
+    "wasm",
+    "wasi",
+    "ledger"
+  ],
+  "license": "GPL-3.0-or-later"
+}

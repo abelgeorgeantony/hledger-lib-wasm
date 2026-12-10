@@ -23,9 +23,17 @@ sed -e 's/^module Main where/module Bridge where/' -e '/^foreign export javascri
 extra=""
 if [ "${USE_COMPAT_STUBS:-0}" = 1 ]; then extra="-i$here/compat"; fi
 
+# If running under `cabal exec --project-file=cabal.project.native`, hledger-lib is
+# already built as a package in GHC_ENVIRONMENT; otherwise compile from source.
+if [ "${USE_CABAL_HLEDGER_LIB:-0}" = 1 ]; then
+  hledger_flags="-package hledger-lib"
+else
+  hledger_flags="-i$hledger_lib"
+fi
+
 # shellcheck disable=SC2086
-ghc --make -O0 -XGHC2021 -DVERSION='"1.52.1"' $extra \
-  -i"$work/gen" -i"$here/shim" -i"$hledger_lib" -i"$here" \
+"${GHC:-ghc}" --make -O0 -XGHC2021 -DVERSION='"2.0"' $extra \
+  -i"$work/gen" -i"$root/bridge" -i"$here/shim" $hledger_flags -i"$here" \
   -outputdir "$work/out" -Wno-missing-signatures \
   "$here/BridgeTests.hs" -o "$work/bridge-tests"
 "$work/bridge-tests"

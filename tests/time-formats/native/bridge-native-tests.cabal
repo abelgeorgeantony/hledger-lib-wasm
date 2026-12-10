@@ -1,0 +1,28 @@
+cabal-version: 2.4
+name: bridge-native-tests
+version: 0.1
+build-type: Simple
+
+library
+  hs-source-dirs: shim
+  exposed-modules:
+      GHC.Wasm.Prim
+  build-depends:
+      base
+    , hledger-lib ==2.0
+    , aeson
+    , blaze-html
+    , blaze-svg
+    , bytestring
+    , cassava
+    , containers
+    , Decimal
+    , directory
+    , extra
+    , megaparsec
+    , mtl
+    , scientific
+    , text
+    , time
+    , vector
+  default-language: Haskell2010

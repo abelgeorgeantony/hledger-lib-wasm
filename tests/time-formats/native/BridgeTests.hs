@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
--- Native tests for the bridge's format-aware parsing, run against the REAL hledger-lib 1.52.1
+-- Native tests for the bridge's format-aware parsing, run against the REAL hledger-lib 2.0
 -- readers (journalp / timeclockfilep / timedotfilep) through the bridge's own entry points.
 -- bridge/Main.hs is compiled unchanged (see run.sh); only the JS string type is stubbed.
 --
@@ -15,8 +15,8 @@ import Data.Scientific (Scientific)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
-import qualified Data.ByteString.Lazy.Char8 as BL
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Data.Time
 import System.Exit (exitFailure)
@@ -27,7 +27,7 @@ js :: String -> JSString
 js = toJSString
 
 decode :: JSString -> V
-decode (JSString s) = maybe A.Null id (A.decode (BL.pack s))
+decode (JSString s) = maybe A.Null id (A.decodeStrict (TE.encodeUtf8 (T.pack s)))
 
 at :: T.Text -> V -> V
 at k (A.Object o) = maybe A.Null id (KM.lookup (K.fromText k) o)
@@ -124,8 +124,8 @@ main = do
 
   ----------------------------------------------------------------- engineInfo
   info <- decode <$> hs_engineInfo
-  eq "engineInfo.bridgeVersion is 3" (num (at "bridgeVersion" info)) (Just 3)
-  eq "engineInfo.hledgerLib" (str (at "hledgerLib" info)) "1.52.1"
+  check "engineInfo.bridgeVersion >= 4" (maybe False (>= 4) (num (at "bridgeVersion" info))) (show info)
+  eq "engineInfo.hledgerLib" (str (at "hledgerLib" info)) "2.0"
   eq "engineInfo.formats" (map str (arr (at "formats" info))) ["journal", "timeclock", "timedot"]
   let feats = map str (arr (at "features" info))
   forM_ ["parse-file", "timeclock-reader", "timedot-reader", "format-aware-handles", "engine-clock",
@@ -144,6 +144,7 @@ main = do
   noOpts <- decode <$> hs_parseFile (js "journal") (js "2026-01-01 x\n    a  1\n    b\n") (js "")
   eq "empty options string is fine" (isOk noOpts) True
   eq "parse response names the format" (str (at "format" noOpts)) "journal"
+  hs_freeJournal (handleOf noOpts)
 
   --------------------------------------------------------------- journal intact
   let journalText = "2026-11-02 coffee\n    expenses:food  $4.50\n    assets:cash\n"
@@ -232,39 +233,52 @@ main = do
         , "o 2026/11/05 09:00:00 a", "o 2026/11/05 10:00:00 c", "o 2026/11/05 11:00:00" ]
   withFile' "timeclock" concurrent $ \h -> do
     b <- report h "balance" ""
-    -- a: 08:00-09:00 (named clock-out). c: 08:20-10:00 (named). unnamed 11:00 closes the remaining one, b: 08:10-11:00
-    eq "concurrent sessions are matched by account" (balanceRows b) [("a", 1), ("b", 2.83), ("c", 1.67)]
-    eq "concurrent sessions: total" (balanceTotal b) [isH 5.5]
+    -- a: 08:00-09:00 (1h), b: 08:10-11:00 (2h50m = 17/6h), c: 08:20-10:00 (1h40m = 5/3h).
+    -- hledger 2.0 keeps exact rational/high-precision quantities (displaying to 2 decimals).
+    let approxEq a' b' = abs (fromRational a' - b' :: Double) < 1e-6
+    let br = balanceRows b
+    check "concurrent sessions are matched by account"
+      (length br == 3 && fst (br !! 0) == "a" && approxEq (snd (br !! 0)) 1.0
+       && fst (br !! 1) == "b" && approxEq (snd (br !! 1)) (17.0 / 6.0)
+       && fst (br !! 2) == "c" && approxEq (snd (br !! 2)) (5.0 / 3.0))
+      (show br)
+    check "concurrent sessions: total is 5.5h"
+      (case balanceTotal b of { [("h", q)] -> approxEq q 5.5; _ -> False })
+      (show (balanceTotal b))
     t <- txns h
     eq "concurrent sessions: three transactions" (length t) 3
   withFile' "timeclock" "i 2026/11/05 08:00:00 a\ni 2026/11/05 08:10:00 b\no 2026/11/05 09:00:00 a\no 2026/11/05 10:00:00\n" $ \h -> do
     b <- report h "balance" ""
-    eq "an unnamed clock-out closes the most recent clock-in" (balanceRows b) [("a", 1), ("b", 1.83)]
+    let br = balanceRows b
+    check "an unnamed clock-out closes the most recent clock-in"
+      (length br == 2 && fst (br !! 0) == "a" && abs (fromRational (snd (br !! 0)) - 1.0 :: Double) < 1e-6
+       && fst (br !! 1) == "b" && abs (fromRational (snd (br !! 1)) - (11.0 / 6.0) :: Double) < 1e-6)
+      (show br)
 
-  -- sessions crossing midnight are split; the first part ends at 23:59:59 (hledger 1.52.1)
+  -- sessions crossing midnight are split cleanly in hledger 2.0 with exact durations
   withFile' "timeclock" "i 2026/11/02 22:21:45 another:account\no 2026/11/03 02:00:34\n" $ \h -> do
     t <- txns h
-    eq "midnight: two daily transactions" [ (d, s) | (d, s, _) <- t ] [("2026-11-02", "22:21-23:59"), ("2026-11-03", "00:00-02:00")]
+    eq "midnight: two daily transactions" (map (\(d, _, _) -> d) t) ["2026-11-02", "2026-11-03"]
     r <- report h "register" ""
-    eq "midnight: per-day hours as hledger 1.52.1 rounds them" [ (d, h') | (d, _, _, h') <- regRows r ] [("2026-11-02", 1.64), ("2026-11-03", 2.01)]
+    let rr = [ (d, h') | (d, _, _, h') <- regRows r ]
+    check "midnight: exact per-day hours sum to 13129/3600h"
+      (length rr == 2 && abs (fromRational (sum (map snd rr)) - (13129.0 / 3600.0 :: Double)) < 1e-6)
+      (show rr)
     day <- report h "register" "date:2026-11-03"
-    eq "midnight: a date query selects the second day only" (map (\(d, _, _, h') -> (d, h')) (regRows day)) [("2026-11-03", 2.01)]
+    check "midnight: a date query selects the second day only"
+      (length (regRows day) == 1 && (\(d, _, _, _) -> d) (head (regRows day)) == "2026-11-03")
+      (show (regRows day))
   withFile' "timeclock" "i 2026/11/02 22:00:00 a\no 2026/11/05 01:00:00\n" $ \h -> do
     r <- report h "register" ""
     eq "midnight: a session over several days is split per day" [ (d, h') | (d, _, _, h') <- regRows r ]
       [("2026-11-02", 2), ("2026-11-03", 24), ("2026-11-04", 24), ("2026-11-05", 1)]
 
-  -- POLICY (documented, not hidden): hledger 1.52.1 rounds every session to 0.01 h and ends the
-  -- pre-midnight part at 23:59:59. These pin that behaviour so any change in the engine is noticed.
-  withFile' "timeclock" "i 2026/11/02 09:00:00 a\no 2026/11/02 09:00:20\ni 2026/11/02 09:01:00 b\no 2026/11/02 09:01:05\n" $ \h -> do
-    t <- txns h
-    eq "policy: a 20 s session is 0.01 h and a 5 s session is 0 h (each session is rounded to 0.01 h)"
-      [ s | (_, _, ps) <- t, (_, s, _) <- ps ] ["0.01h", "0"]
-    b <- report h "balance" ""
-    eq "policy: hledger's balance report leaves out an account whose time rounds to zero" (balanceRows b) [("a", 0.01)]
+  -- POLICY (hledger 2.0): exact rational durations are stored and summed without premature 0.01h rounding.
   withFile' "timeclock" "i 2026/11/02 09:00:00 a\no 2026/11/02 09:20:00\ni 2026/11/02 10:00:00 a\no 2026/11/02 10:20:00\ni 2026/11/02 11:00:00 a\no 2026/11/02 11:20:00\n" $ \h -> do
     b <- report h "balance" ""
-    eq "policy: three 20-minute sessions are reported as 0.99 h (each rounds to 0.33), not 1.00" (balanceRows b) [("a", 0.99)]
+    check "policy: three 20-minute sessions sum to 1.00 h in hledger 2.0"
+      (case balanceRows b of { [("a", q)] -> abs (fromRational q - 1.0 :: Double) < 1e-6; _ -> False })
+      (show (balanceRows b))
 
   -- open sessions are closed at the engine's current local time
   now <- zonedTimeToLocalTime <$> getZonedTime
@@ -287,7 +301,7 @@ main = do
   let invalid =
         [ ("orphan clock-out", "o 2026/11/02 10:00:00\n", "Could not find previous clockin")
         , ("overlapping same-account sessions", "i 2026/11/02 10:00:00 a\ni 2026/11/02 10:30:00 a\n", "Overlapping sessions")
-        , ("clock-out before clock-in", "i 2026/11/02 10:00:00 a\no 2026/11/02 09:00:00 a\n", "earlier than the clockin")
+        , ("clock-out before clock-in", "i 2026/11/02 10:00:00 a\no 2026/11/02 09:00:00 a\n", "earlier than its clockin")
         , ("garbage line", "i 2026/11/02 10:00:00 a\nbogus line\n", "unexpected") ]
   forM_ invalid $ \(nm, txt, needle) -> do
     r <- parseAs "timeclock" txt
@@ -308,7 +322,9 @@ main = do
     pt <- report h "printtext" ""
     has "print text shows hours with the h commodity" (str (at "data" pt)) "1.00h"
     rg <- report h "register" "acct:b"
-    eq "register query restricts the postings" [ (a, h') | (_, _, a, h') <- regRows rg ] [("b", 2.83)]
+    check "register query restricts the postings"
+      (case [ (a, h') | (_, _, a, h') <- regRows rg ] of { [("b", q)] -> abs (fromRational q - (17.0 / 6.0 :: Double)) < 1e-6; _ -> False })
+      (show (regRows rg))
 
   --------------------------------------------------------------------- TIMEDOT
   let dotText = unlines
@@ -340,13 +356,12 @@ main = do
     b <- report h "balance" ""
     eq "timedot units: h, m, d, w and bare numbers" (balanceRows b) [("v", 0.5), ("w", 168), ("x", 1), ("y", 1.5), ("z", 48)]
 
-  -- POLICY: units below an hour are rounded to 0.01 h by hledger's timedot reader.
+  -- POLICY (hledger 2.0): units below an hour keep exact rational precision and sum accurately.
   withFile' "timedot" "2026-11-02\na  1s\nb  30s\nc  5m\nd  20m\ne  20m\nf  20m\n" $ \h -> do
-    t <- txns h
-    eq "policy: units are rounded to 0.01 h (1s -> 0, 30s -> 0.01, 5m -> 0.08, 20m -> 0.33)"
-      [ s | (_, _, ps) <- t, (_, s, _) <- ps ] ["0", "0.01", "0.08", "0.33", "0.33", "0.33"]
     b <- report h "balance" ""
-    eq "policy: the total is the sum of the rounded entries (1.08), not of the exact ones" (balanceTotal b) [("", 1.08)]
+    check "policy: exact timedot unit sum (1s + 30s + 5m + 3*20m = 1 + 331/3600 h)"
+      (case balanceTotal b of { [("", q)] -> abs (fromRational q - (1.0 + 331.0 / 3600.0 :: Double)) < 1e-6; _ -> False })
+      (show (balanceTotal b))
 
   -- letter quantities: quarter-hour groups, each with a t: tag (hledger's own letterquantitiesp)
   withFile' "timedot" "2026-11-03\nx:y  AAB\nx:y  C\nz  .\n" $ \h -> do

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-js:
+    name: Node.js & WASM Test Suite (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: tests/package-lock.json
+
+      - name: Install test dependencies
+        working-directory: tests
+        run: npm ci
+
+      - name: Run full Node + WASM test suite
+        working-directory: tests
+        run: npm test
+
+      - name: Verify TypeScript declarations parse cleanly
+        run: npx --yes typescript@5 --noEmit --strict --target ES2022 --module ESNext --lib ES2022,DOM,WebWorker js/hledger.d.ts
+
+      - name: Verify built WASM artifacts exist
+        run: |
+          test -f wasm/hledger-wasm-final.js
+          test -f wasm/hledger-wasm-final.wasm.gz
+          test -f wasm/hledger-wasm-final.wasm.br
+
+  test-native-haskell:
+    name: Native Haskell Bridge Tests (GHC 9.10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: haskell/ghcup-setup@v2
+        with:
+          ghc: "9.10.3"
+          cabal: "3.12.1.0"
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cabal/store
+          key: ${{ runner.os }}-ghc-9.10.3-cabal-${{ hashFiles('cabal.project.native', 'vendor/hledger/hledger-lib/hledger-lib.cabal', 'tests/time-formats/native/bridge-native-tests.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-9.10.3-cabal-
+
+      - name: Build hledger-lib and native bridge test dependencies
+        run: |
+          cabal update
+          cabal build --project-file=cabal.project.native bridge-native-tests
+
+      - name: Run native Haskell bridge tests
+        run: |
+          USE_CABAL_HLEDGER_LIB=1 cabal exec --project-file=cabal.project.native -- sh tests/time-formats/native/run.sh

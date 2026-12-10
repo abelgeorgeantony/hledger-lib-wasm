@@ -10,6 +10,7 @@ const shimPath = [
   resolvePath(root, "tests/node_modules/@bjorn3/browser_wasi_shim/dist/index.js"),
 ].find((p) => existsSync(p));
 const MAP = {
+  "@bjorn3/browser_wasi_shim": pathToFileURL(shimPath).href,
   "http://localhost:5001/wasm/hledger-wasm-final.js": pathToFileURL(resolvePath(root, "wasm/hledger-wasm-final.js")).href,
   "https://cdn.jsdelivr.net/npm/@bjorn3/browser_wasi_shim@0.4.2/dist/index.js": pathToFileURL(shimPath).href,
 };

@@ -27,7 +27,7 @@ export async function loadEngine() {
     ConsoleStdout.lineBuffered((m) => console.error("[wasm]", m)),
     new PreopenDirectory("/", virtualFiles),
   ];
-  const wasi = new WASI([], [], fds, { debug: false });
+  const wasi = new WASI([], ["HOME=/"], fds, { debug: false });
   const box = {};
   let bytes = readFileSync(WASM_PATH);
   if (WASM_PATH.endsWith(".gz")) bytes = gunzipSync(bytes);
@@ -43,6 +43,7 @@ export async function loadEngine() {
     clearFiles: () => virtualFiles.clear(),
     async info() { return ex.engineInfo ? J(ex.engineInfo()) : { ok: true, bridgeVersion: 1, features: [] }; },
     async load(text, forecast = false) { const r = await J(ex.parseJournal(text, forecast ? "1" : "")); if (r.ok) handle = r.handle; return r; },
+    async parseCsv(csv, rulesPath) { const r = await J(ex.parseCsv(csv, rulesPath)); if (r.ok) handle = r.handle; return r; },
     report: async (name, q = "") => J(ex.runReport(handle, name, q)),
     txns: async () => J(ex.getJournalJSON(handle)),
     del: async (i) => J(ex.deleteTransaction(handle, i, "")),

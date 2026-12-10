@@ -38,7 +38,7 @@ if (missing.length) {
   test("engineInfo advertises the time formats", async () => {
     const s = await HledgerSession.init();
     const info = await s.engineInfo();
-    assert.equal(info.hledgerLib, "1.52.1");
+    assert.equal(info.hledgerLib, "2.0");
     assert.ok(info.bridgeVersion >= 3);
     assert.deepEqual(info.formats, ["journal", "timeclock", "timedot"]);
     for (const f of ["timeclock", "timedot", "journal"]) assert.deepEqual(formatSupport(info, f), { supported: true, missing: [] });
@@ -57,7 +57,10 @@ if (missing.length) {
     assert.equal(r.ok, true);
     assert.equal(s.format, "timeclock");
     const bal = await s.balance("");
-    assert.deepEqual(balance(bal), { a: 3.65, b: 1.5 });
+    const got = balance(bal);
+    assert.ok(Math.abs(got.a - 13129 / 3600) < 1e-9, `expected exact 13129/3600h, got ${got.a}`);
+    assert.equal(got.b, 1.5);
+    assert.equal(bal.data[0][0][3][0].astyle.asprecision, 2);
     assert.deepEqual(hours((await s.balance("acct:b")).data[1]), [["h", 1.5]]);
     await s.dispose();
   });
@@ -78,7 +81,12 @@ if (missing.length) {
   test("timedot: dots, units, letters and tags", async () => {
     const s = await HledgerSession.init();
     assert.equal((await s.loadTimedot("2026-11-02\nwork  .... ..\nhome  20m\nx  AAB\n")).ok, true);
-    assert.deepEqual(balance(await s.balance("")), { home: 0.33, work: 1.5, x: 0.75 });
+    const tdBal = await s.balance("");
+    const tdGot = balance(tdBal);
+    assert.ok(Math.abs(tdGot.home - 20 / 60) < 1e-9, `expected exact 20/60h, got ${tdGot.home}`);
+    assert.equal(tdGot.work, 1.5);
+    assert.equal(tdGot.x, 0.75);
+    assert.equal(tdBal.data[0][0][3][0].astyle.asprecision, 2);
     const tags = await s.tags("");
     assert.deepEqual(tags.data, ["t"]);
     const regB = await s.register("tag:t=B");

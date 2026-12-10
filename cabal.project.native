@@ -1,0 +1,6 @@
+-- Native host GHC project for running tests/time-formats/native/run.sh via cabal:
+--   cabal build --project-file=cabal.project.native bridge-native-tests
+--   USE_CABAL_HLEDGER_LIB=1 cabal exec --project-file=cabal.project.native -- sh tests/time-formats/native/run.sh
+packages:
+  vendor/hledger/hledger-lib
+  tests/time-formats/native
