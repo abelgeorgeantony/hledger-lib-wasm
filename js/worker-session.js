@@ -212,7 +212,12 @@ export class HledgerWorkerSession {
   loadFile(text, format, options = {}, signal = null) { return this.#call("loadFile", [text, format, options], signal); }
   loadTimeclock(text, options = {}, signal = null) { return this.#call("loadTimeclock", [text, options], signal); }
   loadTimedot(text, options = {}, signal = null) { return this.#call("loadTimedot", [text, options], signal); }
-  loadJournal(text, forecastOrOptions = false, signal = null) { return this.#call("loadJournal", [text, forecastOrOptions], signal); }
+  loadJournal(text, forecastOrOptions = false, extraOptionsOrSignal = null, maybeSignal = null) {
+    if (extraOptionsOrSignal && typeof extraOptionsOrSignal === "object" && !("aborted" in extraOptionsOrSignal)) {
+      return this.#call("loadJournal", [text, forecastOrOptions, extraOptionsOrSignal], maybeSignal);
+    }
+    return this.#call("loadJournal", [text, forecastOrOptions], extraOptionsOrSignal ?? maybeSignal);
+  }
   parseCsv(csvText, rulesText, options = {}, signal = null) { return this.#call("parseCsv", [csvText, rulesText, options], signal); }
   parseCsvPreview(csvText, separator = "", signal = null) { return this.#call("parseCsvPreview", [csvText, separator], signal); }
 

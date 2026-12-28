@@ -26,6 +26,7 @@ executable hledger-wasm
     , Decimal
     , directory
     , extra
+    , filepath
     , ghc-experimental
     , megaparsec
     , mtl

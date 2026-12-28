@@ -111,9 +111,16 @@ export class VirtualFS {
     const segments = normalizeVirtualPath(path);
     const key = segments.join("/");
     const bytes = toBytes(content);
+    // Keep #files consistent with WASI tree if a file replaces a directory or vice versa.
+    const dirPrefix = `${key}/`;
+    for (const existing of [...this.#files.keys()]) {
+      if (existing.startsWith(dirPrefix) || key.startsWith(`${existing}/`)) {
+        this.#files.delete(existing);
+      }
+    }
     this.#files.set(key, bytes);
     for (const binding of this.#bindings) {
-      this.#insertIntoTree(binding.shim, binding.rootMap, segments, bytes);
+      this.#insertIntoTree(binding.shim, binding.rootMap, binding.rootDir, segments, bytes);
     }
     return key;
   }
@@ -220,16 +227,19 @@ export class VirtualFS {
    */
   toPreopenDirectory(wasiShim) {
     const rootMap = new Map();
+    const preopen = new wasiShim.PreopenDirectory("/", rootMap);
+    const rootDir = preopen.dir ?? null;
     for (const [key, bytes] of this.#files.entries()) {
-      this.#insertIntoTree(wasiShim, rootMap, key.split("/"), bytes);
+      this.#insertIntoTree(wasiShim, rootMap, rootDir, key.split("/"), bytes);
     }
-    const binding = { shim: wasiShim, rootMap };
+    const binding = { shim: wasiShim, rootMap, rootDir };
     this.#bindings.push(binding);
-    return new wasiShim.PreopenDirectory("/", rootMap);
+    return preopen;
   }
 
-  #insertIntoTree(wasiShim, rootMap, segments, bytes) {
+  #insertIntoTree(wasiShim, rootMap, rootDir, segments, bytes) {
     let dirMap = rootMap;
+    let parentDir = rootDir;
     for (let i = 0; i < segments.length - 1; i++) {
       const seg = segments[i];
       let next = dirMap.get(seg);
@@ -239,8 +249,10 @@ export class VirtualFS {
         next = typeof DirectoryCtor === "function"
           ? new DirectoryCtor(subMap)
           : { contents: subMap };
+        if (parentDir && typeof next === "object") next.parent = parentDir;
         dirMap.set(seg, next);
       }
+      parentDir = next;
       dirMap = next.contents;
     }
     const leaf = segments[segments.length - 1];

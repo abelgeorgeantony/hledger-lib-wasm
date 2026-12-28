@@ -111,6 +111,8 @@ export interface ParseOptions {
   pivot?: string;
   today?: string;
   closeApplyAccount?: boolean;
+  /** Virtual workspace path of the root file (e.g. `"2025/2025.journal"`) used to resolve relative `include` directives. */
+  filePath?: string;
 }
 
 export interface CsvParseOptions extends ParseOptions {
@@ -125,6 +127,7 @@ export interface LoadInfo {
   parseMs?: number;
   txnCount?: number;
   fileCount?: number;
+  filePath?: string;
 }
 
 export interface LoadResult extends BridgeResultBase {
@@ -135,6 +138,7 @@ export interface LoadResult extends BridgeResultBase {
   parseMs?: number;
   txnCount?: number;
   fileCount?: number;
+  filePath?: string;
 }
 
 export type IntervalUnit = "day" | "days" | "week" | "weeks" | "month" | "months" | "quarter" | "quarters" | "year" | "years";
@@ -427,7 +431,7 @@ export declare class HledgerSession {
   loadFile(text: string, format: InputFormat, options?: ParseOptions): Promise<LoadResult>;
   loadTimeclock(text: string, options?: ParseOptions): Promise<LoadResult>;
   loadTimedot(text: string, options?: ParseOptions): Promise<LoadResult>;
-  loadJournal(journalText: string, forecastOrOptions?: boolean | ParseOptions): Promise<LoadResult>;
+  loadJournal(journalText: string, forecastOrOptions?: boolean | ParseOptions, extraOptions?: ParseOptions): Promise<LoadResult>;
   parseCsv(csvText: string, rulesText: string, options?: CsvParseOptions | boolean): Promise<LoadResult>;
   parseCsvPreview(csvText: string, separator?: string): Promise<BridgeResponse<CsvPreview>>;
 
@@ -509,6 +513,7 @@ export declare class HledgerWorkerSession {
   loadTimeclock(text: string, options?: ParseOptions, signal?: AbortSignal | null): Promise<LoadResult>;
   loadTimedot(text: string, options?: ParseOptions, signal?: AbortSignal | null): Promise<LoadResult>;
   loadJournal(journalText: string, forecastOrOptions?: boolean | ParseOptions, signal?: AbortSignal | null): Promise<LoadResult>;
+  loadJournal(journalText: string, forecast: boolean, extraOptions: ParseOptions, signal?: AbortSignal | null): Promise<LoadResult>;
   parseCsv(csvText: string, rulesText: string, options?: CsvParseOptions | boolean, signal?: AbortSignal | null): Promise<LoadResult>;
   parseCsvPreview(csvText: string, separator?: string, signal?: AbortSignal | null): Promise<BridgeResponse<CsvPreview>>;
 

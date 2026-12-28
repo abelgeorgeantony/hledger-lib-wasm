@@ -14,7 +14,8 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Data.Time.LocalTime (TimeZone(..))
-import System.Directory (removeFile)
+import System.Directory (doesDirectoryExist, removeFile)
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Unsafe (unsafePerformIO)
 
 import Hledger.Data.Journal (journalApplyAliases, journalPivot)
@@ -38,13 +39,13 @@ import Bridge.Mutations
   )
 import Bridge.Options
   ( ForecastSpec(..), ParseOptions(..), buildInputOpts, defParseOptions
-  , parseOptionsFrom, parseSepFormat
+  , parseOptionsFrom, parseSepFormat, resolveRootFilePath
   )
 import Bridge.Reports (runReportImpl)
 import Bridge.TimeInspect (inspectTimeclockImpl, inspectTimedotImpl)
 import Bridge.Types
-  ( InputFormat(..), activeHandleCount, currentLocal, currentLocalDay
-  , formatClock, freeJournalHandle, inputFormatName, jsonError
+  ( InputFormat(..), activeHandleCount, cleanSourceName, currentLocal
+  , currentLocalDay, formatClock, freeJournalHandle, inputFormatName, jsonError
   , registerJournal, rootSourceName, safeJsonIO, setTimeZoneIO
   )
 
@@ -52,10 +53,11 @@ import Bridge.Types
 csvTmpSeq :: IORef Int
 csvTmpSeq = unsafePerformIO (newIORef 0)
 
-nextTmpRulesPath :: IO FilePath
-nextTmpRulesPath = do
+nextTmpRulesPathIn :: FilePath -> IO FilePath
+nextTmpRulesPathIn dir = do
   n <- atomicModifyIORef' csvTmpSeq (\i -> let i' = i + 1 in (i', i'))
-  pure ("/__hledger_wasm_tmp_rules_" ++ show n ++ ".rules")
+  let fname = "__hledger_wasm_tmp_rules_" ++ show n ++ ".rules"
+  pure (if null dir || dir == "/" || dir == "." then "/" ++ fname else dir </> fname)
 
 -- ---------------------------------------------------------------------------
 -- Parsing entry points
@@ -77,42 +79,48 @@ hs_parseFile jsFormat jsText jsOptions = safeJsonIO $
          Right po -> loadTextClean fmt po (T.pack optStr) (T.pack (fromJSString jsText))
 
 loadTextClean :: InputFormat -> ParseOptions -> T.Text -> T.Text -> IO [Pair]
-loadTextClean fmt po rawOptsTxt text = do
-  t0 <- getCurrentTime
-  (clock, tz) <- currentLocal
-  today0 <- currentLocalDay
-  let allowForecast = fmt == FormatJournal
-      parseOpts = buildInputOpts today0 allowForecast po
-      parser = case fmt of
-        FormatJournal   -> parseAndFinaliseJournal (journalp parseOpts)       parseOpts rootSourceName text
-        FormatTimeclock -> parseAndFinaliseJournal (timeclockfilep parseOpts) parseOpts rootSourceName text
-        FormatTimedot   -> parseAndFinaliseJournal (timedotfilep parseOpts)   parseOpts rootSourceName text
-        FormatCsv       -> parseAndFinaliseJournal (journalp parseOpts)       parseOpts rootSourceName text
-  result <- runExceptT $ do
-    j0 <- parser
-    j1 <- liftEither (journalApplyAliases (aliasesFromOpts parseOpts) j0)
-    let j2 = if null (poPivot po) then j1 else journalPivot (T.pack (poPivot po)) j1
-    pure j2
-  t1 <- getCurrentTime
-  let parseMs = realToFrac (diffUTCTime t1 t0) * (1000.0 :: Double)
-  case result of
+loadTextClean fmt po rawOptsTxt text =
+  case resolveRootFilePath (poFilePath po) of
     Left err -> pure (jsonError (T.pack err))
-    Right j ->
-      case (if poStrict po then journalStrictChecks j else Right ()) of
-        Left strictErr -> pure (jsonError (T.pack strictErr))
-        Right () -> do
-          handle <- registerJournal fmt rawOptsTxt j
-          pure $
-            [ "ok"        .= True
-            , "handle"    .= handle
-            , "format"    .= inputFormatName fmt
-            , "parseMs"   .= (fromIntegral (round (parseMs * 100) :: Integer) / (100.0 :: Double))
-            , "txnCount"  .= length (jtxns j)
-            , "fileCount" .= length (jfiles j)
-            ]
-            ++ (if fmt == FormatTimeclock
-                  then [ "asOf" .= formatClock clock, "utcOffsetMinutes" .= timeZoneMinutes tz ]
-                  else [])
+    Right rootPath -> do
+      t0 <- getCurrentTime
+      (clock, tz) <- currentLocal
+      today0 <- currentLocalDay
+      let allowForecast = fmt == FormatJournal
+          parseOpts = buildInputOpts today0 allowForecast po
+          parser = case fmt of
+            FormatJournal   -> parseAndFinaliseJournal (journalp parseOpts)       parseOpts rootPath text
+            FormatTimeclock -> parseAndFinaliseJournal (timeclockfilep parseOpts) parseOpts rootPath text
+            FormatTimedot   -> parseAndFinaliseJournal (timedotfilep parseOpts)   parseOpts rootPath text
+            FormatCsv       -> parseAndFinaliseJournal (journalp parseOpts)       parseOpts rootPath text
+      result <- runExceptT $ do
+        j0 <- parser
+        j1 <- liftEither (journalApplyAliases (aliasesFromOpts parseOpts) j0)
+        let j2 = if null (poPivot po) then j1 else journalPivot (T.pack (poPivot po)) j1
+        pure j2
+      t1 <- getCurrentTime
+      let parseMs = realToFrac (diffUTCTime t1 t0) * (1000.0 :: Double)
+      case result of
+        Left err -> pure (jsonError (T.pack err))
+        Right j ->
+          case (if poStrict po then journalStrictChecks j else Right ()) of
+            Left strictErr -> pure (jsonError (T.pack strictErr))
+            Right () -> do
+              handle <- registerJournal fmt rootPath rawOptsTxt j
+              pure $
+                [ "ok"        .= True
+                , "handle"    .= handle
+                , "format"    .= inputFormatName fmt
+                , "parseMs"   .= (fromIntegral (round (parseMs * 100) :: Integer) / (100.0 :: Double))
+                , "txnCount"  .= length (jtxns j)
+                , "fileCount" .= length (jfiles j)
+                ]
+                ++ (if rootPath /= rootSourceName
+                      then [ "filePath" .= cleanSourceName rootPath ]
+                      else [])
+                ++ (if fmt == FormatTimeclock
+                      then [ "asOf" .= formatClock clock, "utcOffsetMinutes" .= timeZoneMinutes tz ]
+                      else [])
 
 hs_parseJournal :: JSString -> JSString -> IO JSString
 hs_parseJournal jstext jsForecast = safeJsonIO $
@@ -129,10 +137,13 @@ parseCsvCore csvText rulesPath po rawOptsTxt = do
     Left err -> pure (jsonError (T.pack err))
     Right mSepFmt -> do
       let parseOpts = buildInputOpts today0 False po
-          inputName = case mSepFmt of
+          defaultInputName = case mSepFmt of
             Just Tsv -> "input.tsv"
             Just Ssv -> "input.ssv"
             _        -> "input.csv"
+          inputName = case resolveRootFilePath (poFilePath po) of
+            Right fp | fp /= rootSourceName -> fp
+            _                               -> defaultInputName
       result <- runExceptT $ do
         (rules, _)           <- readRules rulesPath
         (jRaw, addErrCtx)    <- readJournalFromCsv rulesPath rules inputName csvText mSepFmt
@@ -150,7 +161,7 @@ parseCsvCore csvText rulesPath po rawOptsTxt = do
               -- Register as FormatCsv so mutations are cleanly refused upfront and getJournalJSON
               -- reports an accurate read-only CSV blockedReason, while preserving the legacy
               -- "format": "journal" load response field for backward compatibility.
-              handle <- registerJournal FormatCsv rawOptsTxt j
+              handle <- registerJournal FormatCsv inputName rawOptsTxt j
               pure
                 [ "ok"        .= True
                 , "handle"    .= handle
@@ -169,17 +180,22 @@ hs_parseCsvText jsCsvText jsRulesText jsOptions = safeJsonIO $
   let optStr = fromJSString jsOptions
   in case parseOptionsFrom optStr of
        Left err -> pure (jsonError ("bad options: " <> T.pack err))
-       Right po -> do
-         let rulesText0 = T.pack (fromJSString jsRulesText)
-             rulesText  = case poSeparator po of
-               Nothing -> rulesText0
-               Just '\t' -> "separator TAB\n" <> rulesText0
-               Just ' '  -> "separator SPACE\n" <> rulesText0
-               Just c    -> "separator " <> T.singleton c <> "\n" <> rulesText0
-         tmpPath <- nextTmpRulesPath
-         TIO.writeFile tmpPath rulesText
-         parseCsvCore (T.pack (fromJSString jsCsvText)) tmpPath po (T.pack optStr)
-           `finally` (try (removeFile tmpPath) :: IO (Either SomeException ()))
+       Right po -> case resolveRootFilePath (poFilePath po) of
+         Left err -> pure (jsonError (T.pack err))
+         Right rootPath -> do
+           let rulesText0 = T.pack (fromJSString jsRulesText)
+               rulesText  = case poSeparator po of
+                 Nothing -> rulesText0
+                 Just '\t' -> "separator TAB\n" <> rulesText0
+                 Just ' '  -> "separator SPACE\n" <> rulesText0
+                 Just c    -> "separator " <> T.singleton c <> "\n" <> rulesText0
+               targetDir = if rootPath == rootSourceName then "/" else takeDirectory rootPath
+           dirExists <- doesDirectoryExist targetDir
+           let effectiveDir = if dirExists then targetDir else "/"
+           tmpPath <- nextTmpRulesPathIn effectiveDir
+           TIO.writeFile tmpPath rulesText
+           parseCsvCore (T.pack (fromJSString jsCsvText)) tmpPath po (T.pack optStr)
+             `finally` (try (removeFile tmpPath) :: IO (Either SomeException ()))
 
 hs_parseCsvPreview :: JSString -> JSString -> IO JSString
 hs_parseCsvPreview jsCsvText jsSep = safeJsonIO $
@@ -308,6 +324,8 @@ hs_engineInfo = safeJsonIO $ do
                      , "warnings-channel"
                      , "dynamic-timezone"
                      , "engine-stats"
+                     , "vfs-paths"
+                     , "root-filepath"
                      ] :: [String])
     ]
 

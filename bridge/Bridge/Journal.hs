@@ -19,7 +19,7 @@ import Control.Monad.State.Strict (evalStateT)
 import Data.Aeson (FromJSON(..), Value(..), eitherDecodeStrict, object, toJSON, withObject, (.:), (.:?), (.!=), (.=))
 import Data.Aeson.Types (Pair)
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (ord)
+import Data.Char (isDigit, ord, toLower)
 import qualified Data.Csv as Csv
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
@@ -27,6 +27,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Calendar (Day)
 import qualified Data.Vector as V
+import System.FilePath (takeExtension)
 import Text.Megaparsec.Pos (SourcePos(..), mkPos, unPos)
 
 import Hledger.Data.AccountType (accountTypeName)
@@ -59,7 +60,7 @@ import qualified Text.Megaparsec as MP
 import Bridge.Options (parseDayText)
 import Bridge.Types
   ( HandleEntry(..), InputFormat(..), cleanSourceName, inputFormatName
-  , invalidHandleError, journalRawText, jsonError, lookupHandle, rootSourceName
+  , invalidHandleError, journalRawTextFor, jsonError, lookupHandle
   , splitLinesClean
   )
 
@@ -129,25 +130,36 @@ realnessName VirtualPosting         = "VirtualPosting"
 realnessName BalancedVirtualPosting = "BalancedVirtualPosting"
 
 -- | Why this transaction cannot be spliced into the root text directly.
-mutationBlocker :: Transaction -> Maybe T.Text
-mutationBlocker t
+mutationBlocker :: FilePath -> Transaction -> Maybe T.Text
+mutationBlocker rootPath t
   | isGeneratedTxn t =
       Just "it is a forecast transaction generated from a periodic rule, not stored in the file"
-  | src /= rootSourceName =
+  | src /= rootClean =
       Just ("it comes from the included file \"" <> T.pack src <> "\" - edit that file instead")
   | otherwise = Nothing
   where
+    rootClean = cleanSourceName rootPath
     src = cleanSourceName (sourceName (fst (tsourcepos t)))
 
--- | Extract a transaction's verbatim source lines from the root file (clean LF, no stray '\r'),
--- falling back to 'showTransaction' for generated/included/non-journal transactions.
-txnSourceText :: InputFormat -> [T.Text] -> Transaction -> T.Text
-txnSourceText fmt rootLines t
+isJournalLikePath :: FilePath -> Bool
+isJournalLikePath fp =
+  map toLower (takeExtension fp) `elem` ["", ".journal", ".hledger", ".ledger", ".j"]
+
+-- | Extract a transaction's verbatim source lines from its source file (clean LF, no stray '\r'),
+-- falling back to 'showTransaction' for generated/CSV/non-journal transactions.
+txnSourceText :: FilePath -> InputFormat -> Map.Map FilePath [T.Text] -> Transaction -> T.Text
+txnSourceText rootPath fmt fileLinesMap t
   | fmt == FormatJournal
-  , isNothing (mutationBlocker t)
-  , let (st, en) = txnLineSpan t
-  , st >= 0 && st < en && en <= length rootLines
-  = T.intercalate "\n" (take (en - st) (drop st rootLines))
+  , not (isGeneratedTxn t)
+  , let rootClean = cleanSourceName rootPath
+        src = cleanSourceName (sourceName (fst (tsourcepos t)))
+        (st, en) = txnLineSpan t
+  , src == rootClean || isJournalLikePath src
+  , Just srcLines <- Map.lookup src fileLinesMap
+  , st >= 0 && st < en && en <= length srcLines
+  , let slice = take (en - st) (drop st srcLines)
+  , src == rootClean || case slice of { (l:_) -> maybe False (isDigit . fst) (T.uncons l); [] -> False }
+  = T.intercalate "\n" slice
   | otherwise
   = showTransaction t
 
@@ -176,8 +188,8 @@ formatRichPosting p = object
       , "line"      .= unPos (sourceLine (baposition ba))
       ]
 
-formatRichTxn :: InputFormat -> [T.Text] -> Int -> Transaction -> Value
-formatRichTxn fmt rootLines idx t = object
+formatRichTxn :: FilePath -> InputFormat -> Map.Map FilePath [T.Text] -> Int -> Transaction -> Value
+formatRichTxn rootPath fmt fileLinesMap idx t = object
   [ "id"            .= idx
   , "date"          .= tdate t
   , "date2"         .= tdate2 t
@@ -192,11 +204,11 @@ formatRichTxn fmt rootLines idx t = object
   , "isModified"    .= isModifiedTxn t
   , "sourceSpan"    .= txnSourceSpanJson t
   , "postings"      .= map formatRichPosting (tpostings t)
-  , "rawText"       .= txnSourceText fmt rootLines t
+  , "rawText"       .= txnSourceText rootPath fmt fileLinesMap t
   , "source"        .= cleanSourceName (sourceName (fst (tsourcepos t)))
-  , "editable"      .= (fmt == FormatJournal && isNothing (mutationBlocker t))
+  , "editable"      .= (fmt == FormatJournal && isNothing (mutationBlocker rootPath t))
   , "blockedReason" .= (case fmt of
-                          FormatJournal -> mutationBlocker t
+                          FormatJournal -> mutationBlocker rootPath t
                           FormatCsv     -> Just "it was imported from a CSV/delimited file, which is read-only; export it as journal text to edit"
                           _             -> Just ("it comes from a " <> inputFormatName fmt <> " file, which is edited as text"))
   ]
@@ -206,9 +218,12 @@ getJournalJSONImpl handle = do
   mEntry <- lookupHandle handle
   case mEntry of
     Nothing -> pure invalidHandleError
-    Just (HandleEntry journal fmt _) -> do
-      let rootLines = splitLinesClean (journalRawText journal)
-          uiTxns    = zipWith (formatRichTxn fmt rootLines) [0..] (jtxns journal)
+    Just (HandleEntry journal fmt rootPath _) -> do
+      let rootClean = cleanSourceName rootPath
+          fileLinesMap =
+            Map.insertWith (\_ old -> old) rootClean (splitLinesClean (journalRawTextFor rootPath journal))
+              (Map.fromList [ (cleanSourceName (jfpath jf), splitLinesClean (jftext jf)) | jf <- jfiles journal ])
+          uiTxns    = zipWith (formatRichTxn rootPath fmt fileLinesMap) [0..] (jtxns journal)
       pure ["ok" .= True, "format" .= inputFormatName fmt, "data" .= uiTxns]
 
 -- ---------------------------------------------------------------------------
@@ -219,7 +234,7 @@ getDirectivesImpl handle = do
   mEntry <- lookupHandle handle
   case mEntry of
     Nothing -> pure invalidHandleError
-    Just (HandleEntry j _ _) ->
+    Just (HandleEntry j _ _ _) ->
       let accts =
             [ object
                 [ "account"          .= acct

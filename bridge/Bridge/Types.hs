@@ -27,6 +27,7 @@ module Bridge.Types
   , activeHandleCount
   , rootSourceName
   , journalRawText
+  , journalRawTextFor
   , journalFileText
   , normalizeLineEndings
   , detectLineEnding
@@ -79,9 +80,10 @@ inputFormatName FormatTimedot   = "timedot"
 inputFormatName FormatCsv       = "csv"
 
 data HandleEntry = HandleEntry
-  { heJournal :: !Journal
-  , heFormat  :: !InputFormat
-  , heOptions :: !T.Text
+  { heJournal  :: !Journal
+  , heFormat   :: !InputFormat
+  , heRootPath :: !FilePath
+  , heOptions  :: !T.Text
   }
 
 data EngineState = EngineState
@@ -154,14 +156,30 @@ setTimeZoneIO tz = do
   setEnv "TZ" tz
   c_tzset
 
--- | Normalize WASI preopen root paths ("/inc.journal", "./inc.journal", "///inc.journal")
--- while preserving "input" as-is.
+-- | Normalize WASI preopen root paths ("/inc.journal", "./inc.journal",
+-- "/2025/../accounts.journal", "///inc.journal") into clean workspace-relative
+-- POSIX paths while preserving "input" as-is.
 cleanSourceName :: FilePath -> FilePath
-cleanSourceName s = go s
+cleanSourceName s =
+  let normalized = map (\c -> if c == '\\' then '/' else c) s
+      rawSegs = filter (not . null) (splitSlash normalized)
+      collapse []       acc = reverse acc
+      collapse (".":xs) acc = collapse xs acc
+      collapse ("..":xs) acc = case acc of
+        (_:rest) -> collapse xs rest
+        []       -> collapse xs []
+      collapse (x:xs)   acc = collapse xs (x : acc)
+  in intercalateSlash (collapse rawSegs [])
   where
-    go ('/':rest@(_:_))   = go rest
-    go ('.':'/':rest@(_:_)) = go rest
-    go x                  = x
+    splitSlash [] = []
+    splitSlash xs =
+      let (seg, rest) = break (== '/') xs
+      in seg : case rest of
+                 []     -> []
+                 (_:ys) -> splitSlash ys
+    intercalateSlash []     = ""
+    intercalateSlash [x]    = x
+    intercalateSlash (x:xs) = x ++ "/" ++ intercalateSlash xs
 
 -- | Force transactions and postings so pure hledger errors surface before entering 'engineState'.
 forceJournal :: Journal -> IO Journal
@@ -169,10 +187,10 @@ forceJournal j = do
   let !_ = sum [ T.length (showTransaction t) | t <- jtxns j ]
   evaluate j
 
-registerJournal :: InputFormat -> T.Text -> Journal -> IO Int
-registerJournal fmt optsTxt j0 = do
+registerJournal :: InputFormat -> FilePath -> T.Text -> Journal -> IO Int
+registerJournal fmt rootPath optsTxt j0 = do
   !j <- forceJournal j0
-  let !entry = HandleEntry j fmt optsTxt
+  let !entry = HandleEntry j fmt rootPath optsTxt
   atomicModifyIORef' engineState $ \(EngineState tbl nextId) ->
     let !tbl'    = Map.insert nextId entry tbl
         !nextId' = nextId + 1
@@ -200,12 +218,17 @@ activeHandleCount = Map.size . esHandles <$> readIORef engineState
 rootSourceName :: FilePath
 rootSourceName = "input"
 
+journalRawTextFor :: FilePath -> Journal -> T.Text
+journalRawTextFor rootPath j =
+  let rootClean = cleanSourceName rootPath
+  in case find ((== rootClean) . cleanSourceName . jfpath) (jfiles j) of
+       Just jf -> jftext jf
+       Nothing -> case jfiles j of
+         (jf:_) -> jftext jf
+         []     -> ""
+
 journalRawText :: Journal -> T.Text
-journalRawText j = case find ((== rootSourceName) . cleanSourceName . jfpath) (jfiles j) of
-  Just jf -> jftext jf
-  Nothing -> case jfiles j of
-    (jf:_) -> jftext jf
-    []     -> ""
+journalRawText = journalRawTextFor rootSourceName
 
 journalFileText :: FilePath -> Journal -> Maybe (FilePath, T.Text)
 journalFileText target j =

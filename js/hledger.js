@@ -389,6 +389,7 @@ export class HledgerSession {
         ...(result.parseMs != null ? { parseMs: result.parseMs } : {}),
         ...(result.txnCount != null ? { txnCount: result.txnCount } : {}),
         ...(result.fileCount != null ? { fileCount: result.fileCount } : {}),
+        ...(result.filePath != null ? { filePath: result.filePath } : {}),
       };
       this.#registerHandle(result.handle);
     }
@@ -431,9 +432,12 @@ export class HledgerSession {
   loadTimeclock(text, options = {}) { return this.loadFile(text, "timeclock", options); }
   loadTimedot(text, options = {}) { return this.loadFile(text, "timedot", options); }
 
-  async loadJournal(journalText, forecastOrOptions = false) {
+  async loadJournal(journalText, forecastOrOptions = false, extraOptions = null) {
     if (forecastOrOptions && typeof forecastOrOptions === "object") {
       return this.loadFile(journalText, "journal", forecastOrOptions);
+    }
+    if (extraOptions && typeof extraOptions === "object") {
+      return this.loadFile(journalText, "journal", { ...extraOptions, forecast: Boolean(forecastOrOptions) });
     }
     const forecast = Boolean(forecastOrOptions);
     const myToken = ++this.#loadToken;

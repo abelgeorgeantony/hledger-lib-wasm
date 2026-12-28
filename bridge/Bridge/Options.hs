@@ -4,6 +4,7 @@ module Bridge.Options
   , ParseOptions(..)
   , defParseOptions
   , parseOptionsFrom
+  , resolveRootFilePath
   , buildInputOpts
   , DeclarablesMode(..)
   , SvgOptsJson(..)
@@ -19,6 +20,7 @@ module Bridge.Options
 import Control.Applicative ((<|>))
 import Data.Aeson (FromJSON(..), Value(..), eitherDecodeStrict, withObject, withText, (.:), (.:?), (.!=))
 import Data.Aeson.Types (Parser)
+import Data.List (intercalate)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -74,6 +76,7 @@ data ParseOptions = ParseOptions
   , poFormat            :: Maybe T.Text   -- for CSV/TSV/SSV
   , poSeparator         :: Maybe Char     -- optional explicit delimiter
   , poCloseApplyAccount :: Bool           -- auto-close unclosed apply account blocks on append
+  , poFilePath          :: Maybe T.Text   -- optional virtual root path (e.g. "2025/2025.journal")
   } deriving (Eq, Show)
 
 defParseOptions :: ParseOptions
@@ -91,6 +94,7 @@ defParseOptions = ParseOptions
   , poFormat            = Nothing
   , poSeparator         = Nothing
   , poCloseApplyAccount = True
+  , poFilePath          = Nothing
   }
 
 instance FromJSON ParseOptions where
@@ -108,6 +112,7 @@ instance FromJSON ParseOptions where
     fmt <- o .:? "format"
     sep <- o .:? "separator"         >>= traverse parseSepChar
     caa <- o .:? "closeApplyAccount" .!= True
+    fp  <- o .:? "filePath"
     pure ParseOptions
       { poForecast          = fc
       , poAuto              = au
@@ -122,7 +127,32 @@ instance FromJSON ParseOptions where
       , poFormat            = fmt
       , poSeparator         = sep
       , poCloseApplyAccount = caa
+      , poFilePath          = fp
       }
+
+-- | Validate and normalize an optional virtual root filePath for parsing.
+-- When omitted or blank, returns "input" (preserving legacy behavior).
+-- When provided (e.g. "2025/2025.journal"), returns an absolute VFS path
+-- ("/2025/2025.journal") so hledger resolves relative includes against its folder.
+resolveRootFilePath :: Maybe T.Text -> Either String FilePath
+resolveRootFilePath Nothing = Right "input"
+resolveRootFilePath (Just raw)
+  | T.null (T.strip raw) = Right "input"
+  | '\0' `elem` T.unpack raw = Left "invalid filePath: NUL byte is not allowed"
+  | otherwise =
+      let normalized = map (\c -> if c == '\\' then '/' else c) (T.unpack (T.strip raw))
+          splitSlash [] = []
+          splitSlash xs =
+            let (seg, rest) = break (== '/') xs
+            in seg : case rest of
+                       []     -> []
+                       (_:ys) -> splitSlash ys
+          parts = filter (\p -> not (null p) && p /= ".") (splitSlash normalized)
+      in if any (== "..") parts
+           then Left "invalid filePath: parent traversal \"..\" is not allowed"
+         else if null parts
+           then Left "invalid filePath: path must name a file"
+         else Right ("/" ++ intercalate "/" parts)
 
 parseSepChar :: T.Text -> Parser Char
 parseSepChar t = case T.toLower (T.strip t) of

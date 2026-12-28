@@ -43,8 +43,8 @@ import Bridge.Options
 import Bridge.Types
   ( HandleEntry(..), InputFormat(..), cleanSourceName, currentLocalDay
   , detectLineEnding, ensureTrailingNewlineWith, inputFormatName
-  , invalidHandleError, journalFileText, journalRawText, jsonError
-  , lookupHandle, rootSourceName, splitLinesClean, updateJournalHandle
+  , invalidHandleError, journalFileText, journalRawTextFor, jsonError
+  , lookupHandle, splitLinesClean, updateJournalHandle
   )
 
 realTxns :: Journal -> [Transaction]
@@ -145,13 +145,14 @@ safeCanonicalize fp = do
 -- optionally replacing one target file with updated text. This guarantees that sequential
 -- edits across multiple included files (and subsequent root edits) preserve prior in-memory
 -- edits even before the caller persists them back to the virtual filesystem.
-buildFileOverrides :: Journal -> Maybe (FilePath, T.Text) -> IO (Map.Map FilePath T.Text)
-buildFileOverrides journal mReplacement = do
-  let mNormTarget = fmap (cleanSourceName . fst) mReplacement
+buildFileOverrides :: FilePath -> Journal -> Maybe (FilePath, T.Text) -> IO (Map.Map FilePath T.Text)
+buildFileOverrides rootPath journal mReplacement = do
+  let rootClean   = cleanSourceName rootPath
+      mNormTarget = fmap (cleanSourceName . fst) mReplacement
       nonRootFiles =
         [ (jfpath jf, jftext jf)
         | jf <- jfiles journal
-        , cleanSourceName (jfpath jf) /= rootSourceName
+        , cleanSourceName (jfpath jf) /= rootClean
         ]
       entries =
         [ (fp, case mReplacement of
@@ -202,7 +203,7 @@ onlyForJournals handle act = do
 
 balanceTransactionImpl :: Int -> String -> String -> IO [Pair]
 balanceTransactionImpl handle txnStr forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) -> do
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) -> do
     let txnText = T.pack txnStr
     today <- currentLocalDay
     vRes <- validateSingleTxnSnippet today txnText
@@ -220,10 +221,10 @@ balanceTransactionImpl handle txnStr forecastOrOpts =
                   then "Root journal had an unclosed 'apply account' directive; inserted 'end apply account' before appending transaction."
                   else "Root journal has an unclosed 'apply account' directive; appended transaction inherits that prefix."
               else pure ()
-            overrides <- buildFileOverrides journal Nothing
+            overrides <- buildFileOverrides rootPath journal Nothing
             let parseOpts  = parseOpts0 { _fileoverrides = overrides }
-                newRawText = appendTransaction closeCount (journalRawText journal) txnText
-            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+                newRawText = appendTransaction closeCount (journalRawTextFor rootPath journal) txnText
+            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath newRawText
             case reparsed of
               Left err -> pure (jsonError (T.pack err))
               Right finalJ ->
@@ -240,7 +241,7 @@ balanceTransactionImpl handle txnStr forecastOrOpts =
 
 previewTransactionImpl :: Int -> String -> String -> IO [Pair]
 previewTransactionImpl handle txnStr forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) -> do
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) -> do
     let txnText = T.pack txnStr
     today <- currentLocalDay
     vRes <- validateSingleTxnSnippet today txnText
@@ -258,10 +259,10 @@ previewTransactionImpl handle txnStr forecastOrOpts =
                   then "Root journal had an unclosed 'apply account' directive; inserted 'end apply account' before appending transaction."
                   else "Root journal has an unclosed 'apply account' directive; appended transaction inherits that prefix."
               else pure ()
-            overrides <- buildFileOverrides journal Nothing
+            overrides <- buildFileOverrides rootPath journal Nothing
             let parseOpts  = parseOpts0 { _fileoverrides = overrides }
-                newRawText = appendTransaction closeCount (journalRawText journal) txnText
-            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+                newRawText = appendTransaction closeCount (journalRawTextFor rootPath journal) txnText
+            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath newRawText
             case reparsed of
               Left err -> pure (jsonError (T.pack err))
               Right finalJ ->
@@ -271,11 +272,12 @@ previewTransactionImpl handle txnStr forecastOrOpts =
                      then pure (jsonError "Expected exactly one transaction.")
                      else
                        let balanced = last afterReal
-                           rootLines = splitLinesClean newRawText
+                           rootClean = cleanSourceName rootPath
+                           fileLinesMap = Map.singleton rootClean (splitLinesClean newRawText)
                        in pure
                             [ "ok"          .= True
                             , "data"        .= showTransaction balanced
-                            , "transaction" .= formatRichTxn FormatJournal rootLines (length (jtxns finalJ) - 1) balanced
+                            , "transaction" .= formatRichTxn rootPath FormatJournal fileLinesMap (length (jtxns finalJ) - 1) balanced
                             ]
 
 -- ---------------------------------------------------------------------------
@@ -283,14 +285,14 @@ previewTransactionImpl handle txnStr forecastOrOpts =
 
 updateTransactionImpl :: Int -> Int -> String -> String -> IO [Pair]
 updateTransactionImpl handle idx txnStr forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) -> do
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) -> do
     let txns = jtxns journal
     if idx < 0 || idx >= length txns
       then pure (jsonError "Transaction index out of bounds")
       else do
         let oldTxn = txns !! idx
             rawTxnText = T.pack txnStr
-        case mutationBlocker oldTxn of
+        case mutationBlocker rootPath oldTxn of
           Just why -> pure (jsonError ("Can't edit this transaction: " <> why))
           Nothing -> do
             today <- currentLocalDay
@@ -302,12 +304,12 @@ updateTransactionImpl handle idx txnStr forecastOrOpts =
                   Left err -> pure (jsonError ("bad options: " <> T.pack err))
                   Right (_, parseOpts0) -> do
                     let (startLine, endLine) = txnLineSpan oldTxn
-                    case spliceTransaction (journalRawText journal) startLine endLine rawTxnText of
+                    case spliceTransaction (journalRawTextFor rootPath journal) startLine endLine rawTxnText of
                       Left err -> pure (jsonError (T.pack err))
                       Right newRawText -> do
-                        overrides <- buildFileOverrides journal Nothing
+                        overrides <- buildFileOverrides rootPath journal Nothing
                         let parseOpts = parseOpts0 { _fileoverrides = overrides }
-                        reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+                        reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath newRawText
                         case reparsed of
                           Left err -> pure (jsonError (T.pack err))
                           Right finalJ ->
@@ -319,8 +321,9 @@ updateTransactionImpl handle idx txnStr forecastOrOpts =
 
 updateTransactionInFileImpl :: Int -> Int -> String -> String -> IO [Pair]
 updateTransactionInFileImpl handle idx txnStr forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) -> do
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) -> do
     let txns = jtxns journal
+        rootClean = cleanSourceName rootPath
     if idx < 0 || idx >= length txns
       then pure (jsonError "Transaction index out of bounds")
       else do
@@ -329,10 +332,10 @@ updateTransactionInFileImpl handle idx txnStr forecastOrOpts =
             src = cleanSourceName (sourceName (fst (tsourcepos oldTxn)))
         if isGeneratedTxn oldTxn
           then pure (jsonError "Can't edit this transaction: it is a forecast transaction generated from a periodic rule, not stored in the file")
-          else if src == rootSourceName
+          else if src == rootClean
             then do
               res <- updateTransactionImpl handle idx txnStr forecastOrOpts
-              pure (if any ((== "ok") . fst) res then res ++ ["file" .= rootSourceName] else res)
+              pure (if any ((== "ok") . fst) res then res ++ ["file" .= T.pack rootClean] else res)
             else case journalFileText src journal of
               Nothing -> pure (jsonError ("Could not locate source text for included file \"" <> T.pack src <> "\""))
               Just (origPath, targetText) -> do
@@ -348,9 +351,9 @@ updateTransactionInFileImpl handle idx txnStr forecastOrOpts =
                         case spliceTransaction targetText startLine endLine rawTxnText of
                           Left err -> pure (jsonError (T.pack err))
                           Right newFileText -> do
-                            overrides <- buildFileOverrides journal (Just (origPath, newFileText))
+                            overrides <- buildFileOverrides rootPath journal (Just (origPath, newFileText))
                             let parseOpts = parseOpts0 { _fileoverrides = overrides }
-                            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName (journalRawText journal)
+                            reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath (journalRawTextFor rootPath journal)
                             case reparsed of
                               Left err -> pure (jsonError (T.pack err))
                               Right finalJ ->
@@ -365,25 +368,25 @@ updateTransactionInFileImpl handle idx txnStr forecastOrOpts =
 
 deleteTransactionImpl :: Int -> Int -> String -> IO [Pair]
 deleteTransactionImpl handle idx forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) -> do
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) -> do
     let txns = jtxns journal
     if idx < 0 || idx >= length txns
       then pure (jsonError "Transaction index out of bounds")
-      else case mutationBlocker (txns !! idx) of
+      else case mutationBlocker rootPath (txns !! idx) of
         Just why -> pure (jsonError ("Can't delete this transaction: " <> why))
         Nothing -> do
           let oldTxn = txns !! idx
               (startLine, endLine) = txnLineSpan oldTxn
-          case deleteTxnsSpliced (journalRawText journal) [(startLine, endLine)] of
+          case deleteTxnsSpliced (journalRawTextFor rootPath journal) [(startLine, endLine)] of
             Left err -> pure (jsonError ("Couldn't delete transaction (nothing was saved): " <> T.pack err))
             Right newRawText -> do
               today <- currentLocalDay
               case resolveMutationOpts today storedOpts forecastOrOpts of
                 Left err -> pure (jsonError ("bad options: " <> T.pack err))
                 Right (_, parseOpts0) -> do
-                  overrides <- buildFileOverrides journal Nothing
+                  overrides <- buildFileOverrides rootPath journal Nothing
                   let parseOpts = parseOpts0 { _fileoverrides = overrides }
-                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+                  reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath newRawText
                   case reparsed of
                     Left err -> pure (jsonError ("Couldn't delete transaction (nothing was saved): " <> T.pack err))
                     Right finalJ ->
@@ -395,7 +398,7 @@ deleteTransactionImpl handle idx forecastOrOpts =
 
 deleteTransactionsImpl :: Int -> String -> String -> IO [Pair]
 deleteTransactionsImpl handle indicesJson forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) ->
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) ->
     case eitherDecodeStrict (TE.encodeUtf8 (T.pack indicesJson)) :: Either String [Int] of
       Left e -> pure (jsonError ("Bad transaction list: " <> T.pack e))
       Right requested -> do
@@ -404,20 +407,20 @@ deleteTransactionsImpl handle indicesJson forecastOrOpts =
             found  = [ (i, Map.lookup i txnMap) | i <- idxs ]
         if null idxs then pure (jsonError "No transactions were selected.")
         else if any (isNothing . snd) found then pure (jsonError "Transaction index out of bounds")
-        else case [ (i, why) | (i, Just t) <- found, Just why <- [mutationBlocker t] ] of
+        else case [ (i, why) | (i, Just t) <- found, Just why <- [mutationBlocker rootPath t] ] of
           ((i, why) : _) -> pure (jsonError ("Can't delete transaction " <> T.pack (show (i + 1)) <> ": " <> why))
           [] -> do
             let spans = [ txnLineSpan t | (_, Just t) <- found ]
-            case deleteTxnsSpliced (journalRawText journal) spans of
+            case deleteTxnsSpliced (journalRawTextFor rootPath journal) spans of
               Left e -> pure (jsonError (T.pack e))
               Right newRawText -> do
                 today <- currentLocalDay
                 case resolveMutationOpts today storedOpts forecastOrOpts of
                   Left err -> pure (jsonError ("bad options: " <> T.pack err))
                   Right (_, parseOpts0) -> do
-                    overrides <- buildFileOverrides journal Nothing
+                    overrides <- buildFileOverrides rootPath journal Nothing
                     let parseOpts = parseOpts0 { _fileoverrides = overrides }
-                    reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName newRawText
+                    reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath newRawText
                     case reparsed of
                       Left err -> pure (jsonError ("The journal would not re-parse after deleting (nothing was saved): " <> T.pack err))
                       Right finalJ ->
@@ -429,11 +432,12 @@ deleteTransactionsImpl handle indicesJson forecastOrOpts =
 
 deleteTransactionsInFileImpl :: Int -> String -> String -> IO [Pair]
 deleteTransactionsInFileImpl handle indicesJson forecastOrOpts =
-  onlyForJournals handle $ \(HandleEntry journal _ storedOpts) ->
+  onlyForJournals handle $ \(HandleEntry journal _ rootPath storedOpts) ->
     case eitherDecodeStrict (TE.encodeUtf8 (T.pack indicesJson)) :: Either String [Int] of
       Left e -> pure (jsonError ("Bad transaction list: " <> T.pack e))
       Right requested -> do
         let idxs   = nub requested
+            rootClean = cleanSourceName rootPath
             txnMap = Map.fromList (zip [0 :: Int ..] (jtxns journal))
             found  = [ (i, Map.lookup i txnMap) | i <- idxs ]
         if null idxs then pure (jsonError "No transactions were selected.")
@@ -443,9 +447,9 @@ deleteTransactionsInFileImpl handle indicesJson forecastOrOpts =
         else do
           let srcs = nub [ cleanSourceName (sourceName (fst (tsourcepos t))) | (_, Just t) <- found ]
           case srcs of
-            [src] | src == rootSourceName -> do
+            [src] | src == rootClean -> do
               res <- deleteTransactionsImpl handle indicesJson forecastOrOpts
-              pure (if any ((== "ok") . fst) res then res ++ ["file" .= rootSourceName] else res)
+              pure (if any ((== "ok") . fst) res then res ++ ["file" .= T.pack rootClean] else res)
             [src] ->
               case journalFileText src journal of
                 Nothing -> pure (jsonError ("Could not locate source text for included file \"" <> T.pack src <> "\""))
@@ -458,9 +462,9 @@ deleteTransactionsInFileImpl handle indicesJson forecastOrOpts =
                       case resolveMutationOpts today storedOpts forecastOrOpts of
                         Left err -> pure (jsonError ("bad options: " <> T.pack err))
                         Right (_, parseOpts0) -> do
-                          overrides <- buildFileOverrides journal (Just (origPath, newFileText))
+                          overrides <- buildFileOverrides rootPath journal (Just (origPath, newFileText))
                           let parseOpts = parseOpts0 { _fileoverrides = overrides }
-                          reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootSourceName (journalRawText journal)
+                          reparsed <- runExceptT $ parseAndFinaliseJournal (journalp parseOpts) parseOpts rootPath (journalRawTextFor rootPath journal)
                           case reparsed of
                             Left err -> pure (jsonError ("The journal would not re-parse after deleting (nothing was saved): " <> T.pack err))
                             Right finalJ ->

@@ -1322,7 +1322,7 @@ runReportImpl handle reportName queryStr optionsStr = do
   mEntry <- lookupHandle handle
   case mEntry of
     Nothing -> pure invalidHandleError
-    Just (HandleEntry journal0 _ _) ->
+    Just (HandleEntry journal0 _ _ _) ->
       case parseReportOptionsFrom optionsStr of
         Left err -> pure (jsonError ("bad report options: " <> T.pack err))
         Right ro ->
